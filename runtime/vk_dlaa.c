@@ -1613,6 +1613,104 @@ static int fg_snapshot(VkCommandBuffer cb, VkImage depth, VkFormat dfmt, VkImage
 }
 
 // dst: the target DLSS's picture goes to, NULL for the light target itself (DLAA in place).
+
+// ---- DLSS 5 Neural Rendering (NGX feature 18, docs/dlss5-nr.md) ------------------------------------------------
+// The community runtime nvngx_dlssnr.dll sits beside the executable and NGX answers DLSSNR.Available = 1 with it
+// (TOTK_DLSS_NR=1 logs that at startup, runtime/dlss_nr.c). This runs the pass at 1:1, the DLAA carrier the community
+// projects use at 100 %, and skips DLAA for that frame: the output target is the DLSS one, so the rest of the frame
+// path is unchanged. Off unless TOTK_DLSS_NR is set; any refusal from NGX falls back to plain DLAA for the run.
+static struct { int tried, ok, failed, intensity; NgxHandle *feat; } NR;
+
+static int nr_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *s = cfg_get("TOTK_DLSS_NR");
+        v = s && *s && strcmp(s, "0") != 0;
+    }
+    return v;
+}
+
+static int nr_evaluate(VkExec *ex, struct Size *e, const VkExecTarget *t, const VkExecTarget *z, VkImageView cv,
+                       VkImageView zv, uint32_t w, uint32_t h, float jx, float jy) {
+    if (!nr_on() || NR.failed || w != e->ow || h != e->oh) return 0;   // 1:1 only (the DLAA carrier)
+    NgxParam *p = D.params;
+    if (!p) return 0;
+    static int cfg_read;
+    if (!cfg_read) {
+        cfg_read = 1;
+        const char *iv = cfg_get("TOTK_DLSS_NR_INTENSITY");
+        NR.intensity = iv && *iv ? atoi(iv) : 100;
+        if (NR.intensity < 0) NR.intensity = 0;
+        if (NR.intensity > 100) NR.intensity = 100;
+    }
+    VkCommandBuffer cb = ex->cb;
+    p_setu(p, "CreationNodeMask", 1);
+    p_setu(p, "VisibilityNodeMask", 1);
+    p_setu(p, "Width", w);
+    p_setu(p, "Height", h);
+    p_setu(p, "OutWidth", e->ow);
+    p_setu(p, "OutHeight", e->oh);
+    p_setf(p, "Jitter.Offset.X", jx);
+    p_setf(p, "Jitter.Offset.Y", jy);
+    NgxResourceVK rc = res_image(cv, t->image, t->format, w, h, VK_IMAGE_ASPECT_COLOR_BIT, 0);
+    NgxResourceVK ro = res_image(e->out_view, e->out, VK_FORMAT_R16G16B16A16_SFLOAT, e->ow, e->oh,
+                                 VK_IMAGE_ASPECT_COLOR_BIT, 1);
+    NgxResourceVK rz = res_image(zv, z->image, z->format, w, h, VK_IMAGE_ASPECT_DEPTH_BIT, 0);
+    NgxResourceVK rm = res_image(e->mv_view, e->mv, VK_FORMAT_R16G16_SFLOAT, w, h, VK_IMAGE_ASPECT_COLOR_BIT, 0);
+    // The runtime's own parameter names (its strings; docs/dlss5-nr.md)
+    p_setp(p, "DLSSNR.Color", &rc);
+    p_setp(p, "DLSSNR.Depth", &rz);
+    p_setp(p, "DLSSNR.MVec", &rm);
+    p_setp(p, "DLSSNR.Output", &ro);
+    p_setu(p, "DLSSNR.Width", w);
+    p_setu(p, "DLSSNR.Height", h);
+    p_seti(p, "DLSSNR.DepthInverted", 0);   // the composite's D32 is 0 near .. 1 far
+    p_setf(p, "DLSSNR.MVecScaleX", 1.0f);
+    p_setf(p, "DLSSNR.MVecScaleY", 1.0f);
+    p_setf(p, "DLSSNR.Intensity", (float)NR.intensity / 100.0f);
+    // The sizes the runtime's subrect vocabulary asks for: the whole image, and 1:1 (the carrier scale)
+    p_setf(p, "DLSSNR.ScalingRatio", 1.0f);
+    static const char *const imgs[] = {"Color", "Depth", "MVec", "Output"};
+    char key[64];
+    for (int i = 0; i < 4; i++) {
+        snprintf(key, sizeof key, "DLSSNR.%sSubrectBaseX", imgs[i]), p_setu(p, key, 0);
+        snprintf(key, sizeof key, "DLSSNR.%sSubrectBaseY", imgs[i]), p_setu(p, key, 0);
+        snprintf(key, sizeof key, "DLSSNR.%sSubrectWidth", imgs[i]), p_setu(p, key, w);
+        snprintf(key, sizeof key, "DLSSNR.%sSubrectHeight", imgs[i]), p_setu(p, key, h);
+    }
+    p_seti(p, "DLSSNR.UseAutoMask", 0);
+    p_seti(p, "DLSSNR.UICorrection", 0);   // the HUD is drawn after this point: there is no UI in the colour
+    p_seti(p, "DLSSNR.MaskBlendMode", 0);
+    p_seti(p, "DLSSNR.Style", 0);
+    p_seti(p, "DLSSNR.Hint.Render.Preset", 0);   // the runtime's own default network
+    p_seti(p, "DLSSNR.Enabled", 1);
+    p_seti(p, "DLSSNR.Reset", D.reset);
+    if (!NR.feat) {
+        if (NR.tried) return 0;
+        NR.tried = 1;
+        NgxResult r = N.create(cb, 18, p, &NR.feat);
+        if (!NGX_OK(r) || !NR.feat) {
+            rt_log("dlss_nr: feature 18 could not be created (%08x): plain DLAA stays", (unsigned)r);
+            NR.failed = 1;
+            return 0;
+        }
+        rt_log("dlss_nr: feature 18 created at %ux%u, intensity %d%%", w, h, NR.intensity);
+    }
+    NgxResult r = N.evaluate(cb, NR.feat, p, NULL);
+    if (!NGX_OK(r)) {
+        rt_log("dlss_nr: feature 18 evaluation failed (%08x): plain DLAA stays", (unsigned)r);
+        NR.failed = 1;
+        return 0;
+    }
+    static int logged;
+    if (!logged) {
+        logged = 1;
+        rt_log("dlss_nr: rendering through feature 18 at %ux%u", w, h);
+    }
+    NR.ok = 1;
+    return 1;
+}
+
 static void evaluate(VkExec *ex, const VkExecTarget *dst) {
     const VkExecTarget *t = &D.color, *z = &D.depth;
     if (!dst) dst = t;
@@ -1654,6 +1752,9 @@ static void evaluate(VkExec *ex, const VkExecTarget *dst) {
         if (!fsr_evaluate(ex, e, t, z, ow, oh, jx, jy, timed)) return;
         goto engine_done;
     }
+    // DLSS 5 Neural Rendering, when its runtime is beside the executable and TOTK_DLSS_NR is set: it renders the
+    // frame itself (1:1), so DLAA is skipped for it.
+    if (nr_evaluate(ex, e, t, z, cv, zv, w, h, jx, jy)) goto engine_done;
     if (!e->feat) {
         p_setu(p, "CreationNodeMask", 1);
         p_setu(p, "VisibilityNodeMask", 1);
