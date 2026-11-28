@@ -72,3 +72,16 @@ The runtime's own strings give the full parameter vocabulary of feature 18:
 3. A menu row (`dlss_nr = 0/1/2`, 2 = the lighter network) and a `TOTK_DLSS_NR` override, default off.
 4. Keep the whole path behind the flag: without the DLL, NGX refuses feature 18 and the port must fall back to
    plain DLAA without touching the frame.
+
+## Where the work stopped (2026-11-28, branch dlss5-dev, commit 8e77b0b)
+
+Feature 18 is created and evaluated without an error from NGX, but the picture is garbled and flickers. The next step,
+agreed with the player:
+
+1. add an RGBA16F image of the render size and a small compute pass that converts the scene colour into it
+   (the port's colour target is R11G11B10; the community carrier feeds RGBA16F), and feed that to `DLSSNR.Color`;
+2. if it still garbles, try `DLSSNR.MVecScaleX/Y` at 1/w, 1/h and with the sign flipped (the port's vectors are
+   pixels, previous minus current, the convention DLSS itself takes);
+3. then the look parameters (`Intensity`, `Style`, `Hint.Render.Preset` A/B) and a first frame-cost measurement.
+
+Everything stays behind `TOTK_DLSS_NR`; without it the port runs plain DLAA.
