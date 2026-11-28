@@ -105,6 +105,8 @@ enum { S_P = 0, S_D12, S_D11, S_I, S_U32, S_D, S_F, S_U64, G_P, G_D12, G_D11, G_
 #else
 enum { S_U64 = 0, S_F, S_D, S_U32, S_I, S_D11, S_D12, S_P, G_U64, G_F, G_D, G_U32, G_I, G_D11, G_D12, G_P };
 #endif
+int vk_nr_convert(VkCommandBuffer cb, VkImageView src, uint32_t w, uint32_t h, VkImage *img, VkImageView *view);
+
 static void p_seti(NgxParam *p, const char *n, int v) { ((SetI)p->vt->slot[S_I])(p, n, v); }
 static void p_setu(NgxParam *p, const char *n, unsigned v) { ((SetU)p->vt->slot[S_U32])(p, n, v); }
 static void p_setf(NgxParam *p, const char *n, float v) { ((SetF)p->vt->slot[S_F])(p, n, v); }
@@ -1652,7 +1654,11 @@ static int nr_evaluate(VkExec *ex, struct Size *e, const VkExecTarget *t, const 
     p_setu(p, "OutHeight", e->oh);
     p_setf(p, "Jitter.Offset.X", jx);
     p_setf(p, "Jitter.Offset.Y", jy);
-    NgxResourceVK rc = res_image(cv, t->image, t->format, w, h, VK_IMAGE_ASPECT_COLOR_BIT, 0);
+    // The runtime reads RGBA16F; the port's colour target is R11G11B10 (runtime/vk_nr.c does the conversion)
+    VkImage nrc_img = VK_NULL_HANDLE;
+    VkImageView nrc_view = VK_NULL_HANDLE;
+    if (!vk_nr_convert(cb, cv, w, h, &nrc_img, &nrc_view)) return 0;
+    NgxResourceVK rc = res_image(nrc_view, nrc_img, VK_FORMAT_R16G16B16A16_SFLOAT, w, h, VK_IMAGE_ASPECT_COLOR_BIT, 0);
     NgxResourceVK ro = res_image(e->out_view, e->out, VK_FORMAT_R16G16B16A16_SFLOAT, e->ow, e->oh,
                                  VK_IMAGE_ASPECT_COLOR_BIT, 1);
     NgxResourceVK rz = res_image(zv, z->image, z->format, w, h, VK_IMAGE_ASPECT_DEPTH_BIT, 0);
@@ -1662,11 +1668,23 @@ static int nr_evaluate(VkExec *ex, struct Size *e, const VkExecTarget *t, const 
     p_setp(p, "DLSSNR.Depth", &rz);
     p_setp(p, "DLSSNR.MVec", &rm);
     p_setp(p, "DLSSNR.Output", &ro);
+    p_setp(p, "DLSSNR.Backbuffer", &rc);   // the runtime lists it; the community carriers pass the same picture
     p_setu(p, "DLSSNR.Width", w);
     p_setu(p, "DLSSNR.Height", h);
     p_seti(p, "DLSSNR.DepthInverted", 0);   // the composite's D32 is 0 near .. 1 far
-    p_setf(p, "DLSSNR.MVecScaleX", 1.0f);
-    p_setf(p, "DLSSNR.MVecScaleY", 1.0f);
+    // TOTK_DLSS_NR_MV: 0 pixels, as DLSS takes them; 1 UV (1/w, 1/h); 2 UV with the sign flipped; 3 pixels flipped
+    static int mv_mode = -1;
+    if (mv_mode < 0) {
+        const char *v = cfg_get("TOTK_DLSS_NR_MV");
+        mv_mode = v && *v ? atoi(v) : 0;
+    }
+    float sx = 1.0f, sy = 1.0f;
+    if (mv_mode == 1 || mv_mode == 2) sx = 1.0f / (float)w, sy = 1.0f / (float)h;
+    if (mv_mode == 2 || mv_mode == 3) sx = -sx, sy = -sy;
+    p_setf(p, "DLSSNR.MVecScaleX", sx);
+    p_setf(p, "DLSSNR.MVecScaleY", sy);
+    p_setf(p, "MV.Scale.X", sx);
+    p_setf(p, "MV.Scale.Y", sy);
     p_setf(p, "DLSSNR.Intensity", (float)NR.intensity / 100.0f);
     // The sizes the runtime's subrect vocabulary asks for: the whole image, and 1:1 (the carrier scale)
     p_setf(p, "DLSSNR.ScalingRatio", 1.0f);
