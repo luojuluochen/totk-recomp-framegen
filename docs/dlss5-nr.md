@@ -45,6 +45,25 @@ Capability parameters the implementations query on the NGX parameter object: `DL
    with the scene at native size, and the cost measured on a Radeon RX 9070 XT (6.2 ms at 1080p, 10.7 ms at 1440p,
    23.5 ms at 4K) is the scale to expect unless the pass runs on the pre-upscale image.
 
+## Measured here (RTX 5070 Ti, driver 615.0, 2026-11-28)
+
+With the community RTX 50 runtime (`nvngx_dlssnr_rtx50.dll`, 266 MB, sha256 `2bc19bc0...`) copied beside `totk.exe`
+as `nvngx_dlssnr.dll`, NGX reports:
+
+```
+DLSSNR.Available=1  DLSSNR.NeedsUpdatedDriver=0  DLSSNR.FeatureInitResult=1  MinDriverVersion 615.0
+```
+
+The runtime's own strings give the full parameter vocabulary of feature 18:
+
+- images: `DLSSNR.Color`, `.Depth`, `.MVec`, `.Output`, `.Backbuffer`, `.UI`, `.UIAlpha`, `.ControlMask`
+- sizes: `DLSSNR.Width`, `.Height`, `DLSSNR.ScalingRatio`
+- depth/motion: `DLSSNR.DepthInverted`, `.MVecScaleX`, `.MVecScaleY`
+- look: `.Intensity`, `.LocalToneStrength`, `.LocalStructureStrength`, `.SkinStructureStrength`, `.Style`,
+  `.Hint.Render.Preset`
+- masking: `.UseAutoMask`, `.MaskBlendMode`, `.UICorrection`
+- state: `.Enabled`, `.Reset`, and `*SubrectBaseX/Y`, `*SubrectWidth/Height` for every image (sub-rectangles)
+
 ## Next steps if the runtime ever becomes available legitimately
 
 1. Put `nvngx_dlssnr.dll` next to `totk.exe`; the NGX core loads models from the executable's folder.
