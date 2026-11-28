@@ -281,6 +281,12 @@ typedef struct {
     } LoggingInfo;
 } NgxFeatureCommonInfo;
 
+// DLSS 5 Neural Rendering (runtime/dlss_nr.c): the probe reads NGX capability parameters through the same vtable.
+extern int (*dlss_nr_probe_caps)(const char *name, int *value);
+extern void dlss_nr_report(const wchar_t *exe_dir);
+static NgxParam *g_nr_caps;
+static int nr_probe_caps(const char *n, int *v) { return g_nr_caps ? NGX_OK(p_geti(g_nr_caps, n, v)) : 0; }
+
 void vk_dlaa_init(void) {
     static int s_inited;
     if (s_inited) return;
@@ -317,7 +323,10 @@ void vk_dlaa_init(void) {
         p_geti(caps, "FrameGeneration.Available", &fg_avail);
         p_geti(caps, "FrameGeneration.NeedsUpdatedDriver", &fg_driver);
         p_geti(caps, "FrameGeneration.FeatureInitResult", &fg_init_res);
+        g_nr_caps = caps;
+        dlss_nr_probe_caps = nr_probe_caps;
     }
+    dlss_nr_report(wdir);
     N.available = ss_avail == 1;
     N.fg_available = fg_avail == 1 || ss_avail == 1;
     objmv = N.available;   // vk_dlaa_available: wanted, and DLSS came up
