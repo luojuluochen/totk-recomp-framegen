@@ -3868,6 +3868,7 @@ static void mo_emit(VkCommandBuffer cb) {
 }
 
 static void mvobj_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSize ib_off, uint64_t t0);
+static void mk_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSize ib_off);
 static void mk_draw(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSize ib_off);
 static void mvobj_draw(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSize ib_off) {
     VkExecDraw *D = ex->draw;
@@ -4134,6 +4135,9 @@ static void mvobj_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSi
     }
     if (!hist_cam && !vk_dlaa_prev_camera(&cam, jit)) {
         MO.nodata++, MO.why[0]++;
+        // No last-frame data for this draw: mark its coverage in the reactive mask, so DLSS takes this frame's picture
+        // there rather than the history of whatever was behind it (what showed through Link's face when he turned).
+        mk_draw_(ex, d, ib, ib_off);
         return;
     }
     static struct { uint64_t frame, key; int moving; VkDescriptorBufferInfo b[17]; uint32_t have; } memo[8192];
@@ -4161,10 +4165,15 @@ static void mvobj_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSi
             if (have_hist && haddr[b - 3]) {
                 VkDescriptorBufferInfo pb;
                 const uint8_t *old, *cur = vk_usnap_bytes(u->addr, u->size);
-                if (cur && vk_usnap_prev(haddr[b - 3], u->size, LIM.ubo_align, &pb, &old) &&
-                    mo_similar(cur, old, u->size, &changed)) {
-                    prevb[b] = pb, have |= 1u << b, moving |= changed << b;
-                    continue;
+                if (cur && vk_usnap_prev(haddr[b - 3], u->size, LIM.ubo_align, &pb, &old)) {
+                    // A skeleton (c5) or an object's place (c7) changes every frame it animates: mo_similar refused it
+                    // and the draw fell back to the camera's motion, which is what showed the picture behind Link
+                    // through his face. The identity match is trusted for these two banks.
+                    changed = memcmp(cur, old, u->size) != 0;
+                    if (b == 5 || b == 7 || mo_similar(cur, old, u->size, &changed)) {
+                        prevb[b] = pb, have |= 1u << b, moving |= changed << b;
+                        continue;
+                    }
                 }
             }
             if (mo_prev_cached(b - 3, u, &prevb[b], &changed))
