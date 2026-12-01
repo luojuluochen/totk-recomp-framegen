@@ -3565,6 +3565,7 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
 // building, or whose last-frame blocks are not in the snapshot, keeps the camera's motion. TOTK_DLAA_OBJMV=0 turns it
 // off (vk_mvprev.c).
 #include "vk_mvobj_fs.h"
+#include "vk_mvobj_hist.h"
 static const char MO_FS_RES[] = "{\"key\":\"mvobj\",\"stage\":\"ps\",\"notes\":[],\"cbufs\":[{\"binding\":1,\"slot\":3}],"
                                 "\"sbufs\":[],\"textures\":[],\"images\":[]}";
 static struct {
@@ -3600,6 +3601,7 @@ typedef struct {
     uint32_t count, instances, base_instance;
     int32_t base_vertex;
     uint64_t cam;                // the draw's camera block (c4), this frame's
+    uint64_t hcam;               // its own camera block last frame (another view), 0: the scene's
 } MoDraw;
 typedef struct { VkBuffer b[17]; VkDeviceSize o[17], sz[17], str[17]; } MoVb;
 static struct {
@@ -3660,6 +3662,7 @@ static char fm_last[400];                          // the last executed list's, 
 static void mo_begin(VkExec *ex, uint64_t frame) {
     mo_drop();
     mo_gen++;
+    vk_mvobj_hist_begin(frame);
     memset(MF, 0, sizeof MF);
     MQ.frame = frame, MQ.fence = ex->fence, MQ.depth_fmt = ex->depth.format;
     memset(MQ.vin, 0, sizeof MQ.vin);
@@ -4037,6 +4040,16 @@ static void mvobj_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSi
         }
     }
     MO.cand++;
+    // Per-draw history (vk_mvobj_hist.c): this draw's identity, the addresses its banks were bound at, and the
+    // previous frame's addresses for the same identity. The address rule (vk_mvprev.c) fails for a block the game
+    // writes at a new address every frame (an object's own c8 view); this finds it by identity instead.
+    uint64_t hkey = vk_mvobj_hist_key(D->B.st.vs, D->B.st.fs, (uint64_t)(uintptr_t)ib, ib_off, (uint32_t)d->count,
+                                      d->base_vertex, d->instances > 0 ? (uint32_t)d->instances : 1);
+    uint32_t hord = vk_mvobj_hist_ord(hkey);
+    uint64_t haddr[17] = {0}, cur_addr[17] = {0};
+    int have_hist = vk_mvobj_hist_prev(hkey, hord, haddr, 17);
+    for (int b = 3; b <= 16; b++) cur_addr[b - 3] = ex->ubo[NVN_STAGE_VS][b - 3].addr;
+    vk_mvobj_hist_note(hkey, hord, cur_addr, 17);
     uint64_t tp = t0 ? kern_now_ns() : 0;
     if (t0) MO.ns_part[0] += tp - t0, MO.n_part[0]++;
     uint64_t frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
@@ -4065,7 +4078,8 @@ static void mvobj_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSi
         // shows) and were half the draws checked and listed. TOTK_MVOBJ_ALL=1 (test) takes them again.
         static int all = -1;
         if (all < 0) all = rt_knob("MVOBJ_ALL", "0");
-        int pass = banks & ~(1u << 4) && (banks >> 4 & 1 || noc4) && (all || banks & (1u << 5 | 1u << 6 | 1u << 7));
+        int pass = banks & ~(1u << 4) && (banks >> 4 & 1 || noc4) &&
+                   (all || banks & (1u << 5 | 1u << 6 | 1u << 7) || banks >> 8 & 1);
         uint32_t look = pass ? (banks & ~(1u << 4) & ~mo_skip()) >> 3 : 0;   // binding index = bank - 3
         vmemo[vi].of = of, vmemo[vi].vs = v, vmemo[vi].banks = banks, vmemo[vi].look = look;
         vmemo[vi].reads = 1, vmemo[vi].pass = (uint8_t)pass;
@@ -4093,8 +4107,20 @@ static void mvobj_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSi
     mo_mask_note(banks, D->B.st.vs);
     // last frame's camera and blocks; held still when none of the position's blocks changed (most of the scenery)
     VkDescriptorBufferInfo cam, prevb[17];
-    float jit[2];
-    if (!vk_dlaa_prev_camera(&cam, jit)) {
+    float jit[2] = {0, 0};
+    int hist_cam = 0;
+    uint64_t self_cam = ex->ubo[NVN_STAGE_VS][1].addr;
+    // The draw's own camera block last frame (an object drawn with its own view): found by identity, where the
+    // scene camera does not apply and the address rule cannot follow its c8 (vk_mvobj_hist.c).
+    if (have_hist && haddr[1] && haddr[1] != self_cam) {
+        const p_bind_buf *u4 = &ex->ubo[NVN_STAGE_VS][1];
+        const uint8_t *old;
+        VkDescriptorBufferInfo pb;
+        if (u4->addr && u4->size && vk_usnap_prev(haddr[1], u4->size, LIM.ubo_align, &pb, &old)) {
+            cam = pb, hist_cam = 1;   // no scene jitter: its own block carries its projection as it was
+        }
+    }
+    if (!hist_cam && !vk_dlaa_prev_camera(&cam, jit)) {
         MO.nodata++, MO.why[0]++;
         return;
     }
@@ -4117,7 +4143,19 @@ static void mvobj_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSi
             if (!(banks >> b & 1) || b == 4) continue;
             const p_bind_buf *u = &ex->ubo[NVN_STAGE_VS][b - 3];
             int changed;
-            if (u->addr && u->size && mo_prev_cached(b - 3, u, &prevb[b], &changed))
+            if (!u->addr || !u->size) continue;
+            // the same draw last frame, by identity: its block at its own address (the c8 view the address rule
+            // cannot follow). mo_similar still refuses a block that is not this frame's a little changed.
+            if (have_hist && haddr[b - 3]) {
+                VkDescriptorBufferInfo pb;
+                const uint8_t *old, *cur = vk_usnap_bytes(u->addr, u->size);
+                if (cur && vk_usnap_prev(haddr[b - 3], u->size, LIM.ubo_align, &pb, &old) &&
+                    mo_similar(cur, old, u->size, &changed)) {
+                    prevb[b] = pb, have |= 1u << b, moving |= changed << b;
+                    continue;
+                }
+            }
+            if (mo_prev_cached(b - 3, u, &prevb[b], &changed))
                 have |= 1u << b, moving |= changed << b;   // the banks whose block changed
         }
         memo[mi].frame = frame, memo[mi].key = key, memo[mi].moving = moving;
@@ -4227,6 +4265,7 @@ static void mvobj_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSi
     q->count = (uint32_t)d->count, q->instances = d->instances > 0 ? (uint32_t)d->instances : 1;
     q->base_vertex = d->base_vertex, q->base_instance = (uint32_t)d->base_instance;
     q->cam = ex->ubo[NVN_STAGE_VS][1].addr;
+    q->hcam = hist_cam ? haddr[1] : 0;   // its own last-frame camera (another view), not the scene's
     MQ.n++;
     MO.draws++;
     for (int i = 0; i < 16; i++)   // the frame's draws per position banks and changed banks (vk_mvobj_frame_masks)
@@ -4310,7 +4349,7 @@ int vk_mvobj_execute(VkExec *ex, uint64_t cam, VkImageView mv, VkImageView depth
     // a draw of another view would move by the difference between the two views
     int kept = 0;
     for (int i = 0; i < MQ.n; i++)
-        if (MQ.d[i].cam == cam) MQ.d[kept++] = MQ.d[i];
+        if (MQ.d[i].cam == cam || MQ.d[i].hcam) MQ.d[kept++] = MQ.d[i];
         else MO.other_cam++;
     MQ.n = kept;
     if (!MQ.n) {
