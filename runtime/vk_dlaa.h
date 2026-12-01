@@ -54,6 +54,9 @@ void vk_mvprev_draw(VkExec *ex);   // vk_mvprev.c: notes the scene draw's object
 // vk_dlaa_prev_camera: last frame's camera block and this frame's jitter, 0 when there is no history.
 int vk_mvobj_execute(VkExec *ex, uint64_t cam, VkImageView mv, VkImageView depth, VkFormat depth_fmt, uint32_t w,
                      uint32_t h);
+// The blended effects' coverage into the DLSS bias mask (vk_exec_draw.c): draws them again into mask (R8). Returns the
+// draws recorded (0: none); the caller has cleared the mask when the characters' mask did not run.
+int vk_maskobj_execute(VkExec *ex, VkImageView mask, uint32_t w, uint32_t h);
 int vk_dlaa_prev_camera(VkDescriptorBufferInfo *out, float jitter[2]);
 // nvn_api_core.c ov_memcpy, after a 64-byte copy on the game's thread: the camera jitter of 1.4.3 (vk_dlaa.c).
 void vk_dlaa_camera_copied(uint64_t lr, uint64_t dst, uint64_t off);

@@ -3868,8 +3868,18 @@ static void mo_emit(VkCommandBuffer cb) {
 }
 
 static void mvobj_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSize ib_off, uint64_t t0);
+static void mk_draw(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSize ib_off);
 static void mvobj_draw(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSize ib_off) {
     VkExecDraw *D = ex->draw;
+    // Blended effects that write no depth (fog, particles, blended foliage): their coverage marks the DLSS bias mask
+    // (mk_draw), so DLSS takes the current picture there instead of the history. The list is shared like MQ's, so the
+    // chunked replay's recording threads take mo_lock around it.
+    if (D->B.st_valid && D->B.st.color.blend_en && !D->B.st.ds.dw) {
+        if (ex->chunked) plat_mutex_lock(&mo_lock);
+        mk_draw(ex, d, ib, ib_off);
+        if (ex->chunked) plat_mutex_unlock(&mo_lock);
+        return;
+    }
     if (MO.failed || !vk_mvprev_on() || !D->B.st_valid) return;
     static int timed = -1;
     if (timed < 0) timed = rt_knob("MVOBJ_TIMES", "0");   // TOTK_MVOBJ_TIMES=1: the summary's times (the clock reads cost)
@@ -4377,6 +4387,298 @@ int vk_mvobj_execute(VkExec *ex, uint64_t cam, VkImageView mv, VkImageView depth
     MO.ran++;
     MO.ns_emit += kern_now_ns() - t0;
     return 1;
+}
+
+// ---- reactive mask draws: blended effects drawn again into the DLSS bias mask
+#include "mask_fs_spv.h"
+static const char MK_FS_RES[] = "{\"key\":\"mask\",\"stage\":\"ps\",\"notes\":[],\"cbufs\":[],\"sbufs\":[],\"textures\":[],\"images\":[]}";
+static struct { const GfxShader *fs; int failed; } MKF;
+static const GfxShader *mk_fs(void) {
+    if (!MKF.fs) {
+        MKF.fs = gfx_shader_own((uint32_t *)mask_fs_spv, sizeof mask_fs_spv / 4, MK_FS_RES);
+        if (!MKF.fs) MKF.failed = 1, rt_log("vk_exec: the reactive mask shader is malformed: off");
+    }
+    return MKF.fs;
+}
+static int mask_on(void) { static int v = -1; if (v < 0) v = rt_knob("MASK_OBJ", "1"); return v; }
+static int mask_max(void) { static int v = -1; if (v < 0) v = rt_knob("MASK_MAX", "0"); return v; }
+
+typedef struct {
+    VkPipeline pipe;
+    const VkPipeInfo *info;
+    uint32_t st, desc, vb;
+    VkDescriptorSet set[2];
+    VkViewport v;
+    VkRect2D sc;
+    VkBuffer ib;
+    VkDeviceSize ib_off;
+    VkIndexType it;
+    uint32_t count, instances, base_instance;
+    int32_t base_vertex;
+} MkDraw;
+static struct {
+    uint64_t frame, fence;
+    VkFormat depth_fmt;
+    MkDraw *d;
+    VkPipeState *st;
+    VkDescSlot *desc;
+    MoVb *vb;
+    int n, cap, nst, cst, nvb, cvb;
+    uint32_t ndesc, cdesc;
+    NVNbufferRange vin[17];
+    uint64_t vgen;
+    VkDescriptorBufferInfo sup;
+    float sup_in[SUP_IN];
+    VkDescriptorSetLayout aset_layout[2];
+    VkDescriptorSet aset[2];
+    uint32_t aset_n[2];
+    VkDescSlot aset_d[2][MAX_DESC];
+} MK;
+static void mk_clear(void) { MK.n = MK.nst = MK.nvb = 0, MK.ndesc = 0, MK.frame = 0; }
+
+static uint32_t mk_vertex_buffers(VkExec *ex) {
+    uint64_t gen = vk_mem_gen();
+    if (MK.nvb && MK.vgen == gen && !memcmp(MK.vin, ex->vbuf, sizeof MK.vin)) {
+        const MoVb *l = &MK.vb[MK.nvb - 1];
+        int same = 1;
+        if (!vk_pipeline_vertex_input_dynamic())
+            for (int b = 0; b < 16 && same; b++) same = l->str[b] == ex->pipe.vstream[b].stride;
+        if (same) return (uint32_t)MK.nvb - 1;
+    }
+    MK.vb = mo_grow(MK.vb, &MK.cvb, MK.nvb + 1, sizeof *MK.vb);
+    MoVb *v = &MK.vb[MK.nvb];
+    for (int b = 0; b < 17; b++) {
+        v->b[b] = Z.zbuf, v->o[b] = 0, v->sz[b] = ZERO_BYTES, v->str[b] = b < 16 ? ex->pipe.vstream[b].stride : 0;
+        if (b == VK_PIPE_ZERO_BINDING) continue;
+        const NVNbufferRange *r = &ex->vbuf[b];
+        VkMemSpan sp;
+        if (!r->address || !vk_mem_resolve(r->address, 1, &sp)) continue;
+        VK_MEM_USE(sp);
+        v->b[b] = sp.buffer, v->o[b] = sp.offset, v->sz[b] = r->size && r->size < sp.avail ? r->size : sp.avail;
+        VK_AHEAD_READ(sp, r->address, v->sz[b], VK_MUSE_VB);
+    }
+    memcpy(MK.vin, ex->vbuf, sizeof MK.vin);
+    MK.vgen = gen;
+    return (uint32_t)MK.nvb++;
+}
+
+static int mk_desc(VkExec *ex, const VkPipeInfo *info, MkDraw *q) {
+    if (info->n_bindings > MAX_BINDINGS) return 0;
+    uint32_t total = 0;
+    for (uint32_t i = 0; i < info->n_bindings; i++) total += info->bindings[i].count ? info->bindings[i].count : 1;
+    if (total > MAX_DESC) return 0;
+    int cdesc = (int)MK.cdesc;
+    MK.desc = mo_grow(MK.desc, &cdesc, (int)(MK.ndesc + total), sizeof *MK.desc);
+    MK.cdesc = (uint32_t)cdesc;
+    VkDescSlot *d = MK.desc + MK.ndesc;
+    memset(d, 0, total * sizeof *d);
+    for (uint32_t i = 0, nd = 0; i < info->n_bindings; i++) {
+        const VkPipeBinding *b = &info->bindings[i];
+        const GfxShaderRes *r = b->res;
+        uint32_t cnt = b->count ? b->count : 1;
+        VkDescSlot *o = &d[nd];
+        int st = nvn_stage_of(b->stage);
+        if (b->kind == VK_PIPE_SUPPORT) {
+            float in[SUP_IN];
+            support_in(ex, in);
+            if (!MK.sup.buffer || memcmp(in, MK.sup_in, sizeof in)) {
+                VkBuffer sb;
+                VkDeviceSize so;
+                support_fill(scratch(ex, SUPPORT_BYTES, &sb, &so), in);
+                MK.sup = (VkDescriptorBufferInfo){sb, so, SUPPORT_BYTES};
+                memcpy(MK.sup_in, in, sizeof in);
+            }
+            o->buffer = MK.sup;
+        } else if (b->kind == GFX_RES_UBO) {
+            for (uint32_t k = 0; k < cnt; k++) o[k].buffer = ubo_info(ex, st, r->slot + (int)k);
+        } else if (b->kind == GFX_RES_SSBO && !(r->flags & 1)) {
+            for (uint32_t k = 0; k < cnt; k++) o[k].buffer = ssbo_info(ex, st, r, 0);
+        } else if (b->kind == GFX_RES_TEX && b->type != VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER) {
+            int locked = 0;
+            for (uint32_t k = 0; k < cnt; k++) {
+                int slot = r->slot + (int)k;
+                tex_info(ex, r, slot >= 0 && slot < 128 ? ex->tex[st][slot] : 0, 0, r->separate, &o[k].image, &locked);
+            }
+            if (locked) vk_texture_unlock();
+        } else {
+            return 0;
+        }
+        nd += cnt;
+    }
+    uint32_t n_sets = info->n_sets ? info->n_sets : 1;
+    q->set[0] = q->set[1] = VK_NULL_HANDLE;
+    for (uint32_t s = 0, i0 = 0, k0 = 0; s < n_sets && s < 2; s++) {
+        uint32_t i1 = i0, k1 = k0;
+        while (i1 < info->n_bindings && (n_sets == 1 || info->bindings[i1].set == s))
+            k1 += info->bindings[i1].count ? info->bindings[i1].count : 1, i1++;
+        if (i1 > i0 && !(s ? info->push1 : info->push)) {
+            VkDescriptorSetLayout sl = s ? info->set_layout1 : info->set_layout;
+            if (MK.aset[s] && MK.aset_layout[s] == sl && MK.aset_n[s] == k1 - k0 &&
+                !memcmp(MK.aset_d[s], d + k0, (k1 - k0) * sizeof *d)) {
+                q->set[s] = MK.aset[s];
+            } else {
+                static VkWriteDescriptorSet w[MAX_BINDINGS];
+                VkDescriptorSet set = alloc_set(ex, sl);
+                for (uint32_t i = i0, k = k0; i < i1; k += info->bindings[i].count ? info->bindings[i].count : 1, i++)
+                    w[i - i0] = mo_write(&info->bindings[i], d + k), w[i - i0].dstSet = set;
+                vkUpdateDescriptorSets(vk_ctx()->device, i1 - i0, w, 0, NULL);
+                q->set[s] = MK.aset[s] = set, MK.aset_layout[s] = sl, MK.aset_n[s] = k1 - k0;
+                memcpy(MK.aset_d[s], d + k0, (k1 - k0) * sizeof *d);
+            }
+        }
+        i0 = i1, k0 = k1;
+    }
+    q->desc = MK.ndesc;
+    MK.ndesc += total;
+    return 1;
+}
+
+static void mk_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSize ib_off) {
+    VkExecDraw *D = ex->draw;
+    const VkExecTarget *z = &ex->depth;
+    if (!z->image || z->format != VK_FORMAT_D32_SFLOAT || D->B.st.samples > 1) return;
+    const GfxShader *fs = D->B.st.fs;   // the draw's own fragment shader: its pipeline (vs and fs) stays the draw's
+    if (!fs) return;
+    VkPipeState ms = D->B.st;
+    ms.vs = D->B.st.vs, ms.fs = fs, ms.feedback = 0;
+    memset(ms.color_fmt, 0, sizeof ms.color_fmt);
+    ms.color_fmt[0] = VK_FORMAT_R8_UNORM;
+    ms.color.blend_en = 0, ms.color.logic_op = 0;
+    ms.chmask.mask = 0x1;
+    ms.ms.a2c = 0;
+    ms.ds.dt = 0, ms.ds.dw = 0;
+    static struct { VkPipeState st; VkPipeline p; const VkPipeInfo *info; int used; } pm[64];
+    static int last = -1;
+    uint32_t pi;
+    if (last >= 0 && pm[last].used && !memcmp(&pm[last].st, &ms, sizeof ms)) {
+        pi = (uint32_t)last;
+    } else {
+        uint64_t ph = 0xcbf29ce484222325ull;
+        for (size_t i = 0; i < sizeof ms; i += 8) {
+            uint64_t w8;
+            memcpy(&w8, (const uint8_t *)&ms + i, sizeof ms - i < 8 ? sizeof ms - i : 8);
+            ph = (ph ^ w8) * 0x100000001b3ull;
+        }
+        pi = (uint32_t)(ph >> 58);
+    }
+    const VkPipeInfo *info = NULL;
+    VkPipeline pipe;
+    int pending = 0;
+    if (pm[pi].used && !memcmp(&pm[pi].st, &ms, sizeof ms)) {
+        info = pm[pi].info;
+        pipe = __atomic_load_n(&info->pipeline, __ATOMIC_ACQUIRE);
+        if (!pipe) return;
+    } else {
+        pipe = vk_pipeline_graphics_async(&ms, &info, &pending, 0);
+        if (pending || !pipe || !info) return;
+        pm[pi].st = ms, pm[pi].p = pipe, pm[pi].info = info, pm[pi].used = 1;
+    }
+    last = (int)pi;
+    uint64_t frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    if (MK.frame != frame || MK.fence != ex->fence || MK.depth_fmt != z->format) {
+        mk_clear();
+        MK.frame = frame, MK.fence = ex->fence, MK.depth_fmt = z->format;
+        memset(MK.vin, 0, sizeof MK.vin);
+        MK.vgen = 0, MK.sup.buffer = VK_NULL_HANDLE;
+        memset(MK.aset, 0, sizeof MK.aset);
+    }
+    MK.d = mo_grow(MK.d, &MK.cap, MK.n + 1, sizeof *MK.d);
+    MkDraw *q = &MK.d[MK.n];
+    if (!mk_desc(ex, info, q)) return;
+    q->pipe = pipe, q->info = info;
+    if (!MK.nst || memcmp(&MK.st[MK.nst - 1], &ms, sizeof ms)) {
+        MK.st = mo_grow(MK.st, &MK.cst, MK.nst + 1, sizeof *MK.st);
+        MK.st[MK.nst++] = ms;
+    }
+    q->st = (uint32_t)MK.nst - 1;
+    q->v = draw_viewport(ex), q->sc = vk_exec_scissor(ex);
+    q->vb = mk_vertex_buffers(ex);
+    q->ib = ib, q->ib_off = ib_off;
+    q->it = d->itype == NVN_INDEX_TYPE_UNSIGNED_SHORT ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
+    q->count = (uint32_t)d->count, q->instances = d->instances > 0 ? (uint32_t)d->instances : 1;
+    q->base_vertex = d->base_vertex, q->base_instance = (uint32_t)d->base_instance;
+    MK.n++;
+}
+
+static void mk_draw(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSize ib_off) {
+    VkExecDraw *D = ex->draw;
+    if (!mask_on() || !D->B.st_valid || !D->B.st.color.blend_en || D->B.st.ds.dw || !ex->depth.image) return;
+    int mx = mask_max();
+    if (mx && MK.n >= mx) return;
+    mk_draw_(ex, d, ib, ib_off);
+}
+
+static void mk_emit(VkCommandBuffer cb) {
+    int dyn_vi = vk_pipeline_vertex_input_dynamic();
+    VkPipeline pipe = VK_NULL_HANDLE;
+    uint32_t st = UINT32_MAX, vb = UINT32_MAX;
+    VkPipelineLayout lay[2] = {0};
+    const VkPipeInfo *pinfo[2] = {0};
+    int pdesc[2] = {-1, -1};
+    VkDescriptorSet bound[2] = {0};
+    const MkDraw *p = NULL;
+    for (int n = 0; n < MK.n; p = &MK.d[n++]) {
+        const MkDraw *q = &MK.d[n];
+        const VkPipeInfo *info = q->info;
+        if (q->pipe != pipe) vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, q->pipe), pipe = q->pipe;
+        if (q->st != st) vk_pipeline_set_dynamic(cb, &MK.st[q->st]), st = q->st;
+        if (!p || memcmp(&q->v, &p->v, sizeof q->v)) vkCmdSetViewportWithCount(cb, 1, &q->v);
+        if (!p || memcmp(&q->sc, &p->sc, sizeof q->sc)) vkCmdSetScissorWithCount(cb, 1, &q->sc);
+        uint32_t n_sets = info->n_sets ? info->n_sets : 1;
+        const VkDescSlot *d = MK.desc + q->desc;
+        for (uint32_t s = 0, i0 = 0, k0 = 0; s < n_sets && s < 2; s++) {
+            uint32_t i1 = i0, k1 = k0;
+            while (i1 < info->n_bindings && (n_sets == 1 || info->bindings[i1].set == s))
+                k1 += info->bindings[i1].count ? info->bindings[i1].count : 1, i1++;
+            if (i1 > i0) {
+                if (s ? info->push1 : info->push) {
+                    int same = lay[s] == info->layout && pinfo[s] == info && pdesc[s] >= 0;
+                    const VkDescSlot *pd = same ? MK.desc + pdesc[s] : NULL;
+                    VkWriteDescriptorSet w[MAX_BINDINGS];
+                    uint32_t nw = 0;
+                    for (uint32_t i = i0, k = k0; i < i1; i++) {
+                        uint32_t cnt = info->bindings[i].count ? info->bindings[i].count : 1;
+                        if (!same || memcmp(d + k, pd + k, cnt * sizeof *d)) w[nw++] = mo_write(&info->bindings[i], d + k);
+                        k += cnt;
+                    }
+                    if (nw) rec_push(vk_pipeline_push_fn(), cb, VK_PIPELINE_BIND_POINT_GRAPHICS, info->layout, s, nw, w);
+                    lay[s] = info->layout, pinfo[s] = info, pdesc[s] = (int)q->desc, bound[s] = VK_NULL_HANDLE;
+                } else if (q->set[s] != bound[s] || lay[s] != info->layout) {
+                    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, info->layout, s, 1, &q->set[s], 0, NULL);
+                    bound[s] = q->set[s], lay[s] = info->layout, pinfo[s] = info, pdesc[s] = -1;
+                }
+            }
+            i0 = i1, k0 = k1;
+        }
+        if (q->vb != vb) {
+            const MoVb *v = &MK.vb[q->vb];
+            vkCmdBindVertexBuffers2(cb, 0, 17, v->b, v->o, v->sz, dyn_vi ? NULL : v->str);
+            vb = q->vb;
+        }
+        if (!p || q->ib != p->ib || q->ib_off != p->ib_off || q->it != p->it) vkCmdBindIndexBuffer(cb, q->ib, q->ib_off, q->it);
+        vkCmdDrawIndexed(cb, q->count, q->instances, 0, q->base_vertex, q->base_instance);
+    }
+}
+
+// Draws the frame's blended effects again into the DLSS bias mask (R8). No depth attachment: the mask pipeline is built
+// from the draw's state with depth test and write off. Returns the draws recorded.
+int vk_maskobj_execute(VkExec *ex, VkImageView mask, uint32_t w, uint32_t h) {
+    if (!MK.n) return 0;
+    VkCommandBuffer cb = ex->cb;
+    VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = mask,
+                                    .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+                                    .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+    VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {w, h}}, .layerCount = 1,
+                          .colorAttachmentCount = 1, .pColorAttachments = &ca};
+    vkCmdBeginRendering(cb, &ri);
+    mk_emit(cb);
+    vkCmdEndRendering(cb);
+    vk_exec_draw_new_cb(ex);
+    ex->dirty = VK_EXEC_DIRTY_ALL;
+    ex->recorded += MK.n;
+    int n = MK.n;
+    mk_clear();
+    return n;
 }
 
 static void bind_index(VkExec *ex, const void *data, uint64_t bytes, VkIndexType type) {
