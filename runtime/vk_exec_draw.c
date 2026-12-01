@@ -4122,7 +4122,9 @@ static void mvobj_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSi
     uint64_t self_cam = ex->ubo[NVN_STAGE_VS][1].addr;
     // The draw's own camera block last frame (an object drawn with its own view): found by identity, where the
     // scene camera does not apply and the address rule cannot follow its c8 (vk_mvobj_hist.c).
-    if (have_hist && haddr[1] && haddr[1] != self_cam) {
+    static int hcam_on = -1;
+    if (hcam_on < 0) hcam_on = rt_knob("MVOBJ_HCAM", "1");   // TOTK_MVOBJ_HCAM=0 (test): the scene camera only
+    if (hcam_on && have_hist && haddr[1] && haddr[1] != self_cam) {
         const p_bind_buf *u4 = &ex->ubo[NVN_STAGE_VS][1];
         const uint8_t *old;
         VkDescriptorBufferInfo pb;
@@ -4537,7 +4539,7 @@ static void mk_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSize 
     VkExecDraw *D = ex->draw;
     const VkExecTarget *z = &ex->depth;
     if (!z->image || z->format != VK_FORMAT_D32_SFLOAT || D->B.st.samples > 1) return;
-    const GfxShader *fs = D->B.st.fs;   // the draw's own fragment shader: its pipeline (vs and fs) stays the draw's
+    const GfxShader *fs = mk_fs();   // the mask outputs 1.0: full "take the current picture", whatever the effect's colour
     if (!fs) return;
     VkPipeState ms = D->B.st;
     ms.vs = D->B.st.vs, ms.fs = fs, ms.feedback = 0;

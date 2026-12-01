@@ -898,13 +898,18 @@ static int mv_pass(VkExec *ex, struct Size *e, VkImageView zv, float jx, float j
     if (rejit && unj_put(cb, cb_bytes, osx, osy, cam.buffer, cam.offset)) full_barrier(cb);
     // The blended effects' coverage into the same bias mask (vk_exec_draw.c vk_maskobj_execute): DLSS takes the current
     // picture where they are drawn instead of the history. Without the characters' mask this frame the mask starts empty.
-    if (!use) {
-        VkClearColorValue zc = {{0, 0, 0, 0}};
+    static int full = -1;
+    if (full < 0) full = rt_knob("MASK_FULL", "0");   // TOTK_MASK_FULL=1 (test): the whole picture trusts this frame
+    if (full || !use) {
+        VkClearColorValue zc;
+        memset(&zc, 0, sizeof zc);
+        if (full) zc.float32[0] = 1.0f;
         VkImageSubresourceRange ar = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         vkCmdClearColorImage(cb, e->mask, VK_IMAGE_LAYOUT_GENERAL, &zc, 1, &ar);
         full_barrier(cb);
     }
     int geombias = vk_maskobj_execute(ex, e->mask_view, w, h);
+    if (full) geombias = 1;
     if (geombias) full_barrier(cb);
     if (T.on > 0) T.cpu_mv += kern_now_ns() - c0;
     times_mark(cb, T_OBJ);
@@ -1798,6 +1803,11 @@ static void evaluate(VkExec *ex, const VkExecTarget *dst) {
         // value (a 64x64 patch at 30.79 without DLAA read 30.09-30.79 frame to frame with AutoExposure and 30.4-30.7,
         // steady, without it). Without it DLSS takes the exposure as 1.
         p_seti(p, "DLSS.Feature.Create.Flags", (1 << 0) | (1 << 1) | (D.fixed_exposure ? 0 : 1 << 6));
+        // The scene depth is reversed (near 1, far 0): DLSS-G and DLSS-NR are told so; the supersampling feature was
+        // not, so DLSS read the sky, at depth 0, as the nearest thing and the history of everything behind it moved.
+        static int dvi = -1;
+        if (dvi < 0) dvi = rt_knob("DLSS_DEPTH_INV", "1");   // test: which direction NGX reads the scene depth in
+        p_seti(p, "DepthInverted", dvi);
         p_seti(p, "DLSS.Enable.Output.Subrects", 0);
         // The model per mode (NVSDK_NGX_DLSS_Hint_Render_Preset: 1 A ... 11 K, 12 L, 13 M), as NVIDIA recommends for
         // DLSS 4.5 (310.x): K (transformer) for DLAA, Quality and Balanced, M for Performance, L for Ultra Performance.
@@ -1849,8 +1859,10 @@ static void evaluate(VkExec *ex, const VkExecTarget *dst) {
     p_setp(p, "DLSS.Input.Bias.Current.Color.Mask", mk || masked ? (void *)&rk : NULL);
     p_setu(p, "DLSS.Input.Bias.Current.Color.Subrect.Base.X", 0);
     p_setu(p, "DLSS.Input.Bias.Current.Color.Subrect.Base.Y", 0);
-    p_setf(p, "MV.Scale.X", 1.0f);
-    p_setf(p, "MV.Scale.Y", 1.0f);
+    static int mvflip = -1;
+    if (mvflip < 0) mvflip = rt_knob("DLSS_MV_FLIP", "1");   // NGX's motion vectors are current - previous
+    p_setf(p, "MV.Scale.X", mvflip ? -1.0f : 1.0f);
+    p_setf(p, "MV.Scale.Y", mvflip ? -1.0f : 1.0f);
     p_setu(p, "DLSS.Render.Subrect.Dimensions.Width", w);
     p_setu(p, "DLSS.Render.Subrect.Dimensions.Height", h);
     p_setf(p, "DLSS.Pre.Exposure", 1.0f);
