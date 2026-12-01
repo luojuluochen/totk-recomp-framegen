@@ -3872,14 +3872,12 @@ static void mk_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSize 
 static void mk_draw(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSize ib_off);
 static void mvobj_draw(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSize ib_off) {
     VkExecDraw *D = ex->draw;
-    // Blended effects that write no depth (fog, particles, blended foliage) and instanced vegetation (grass, whose
-    // instance data the game rewrites every frame, so a variant would compute last frame's position from this frame's
-    // instances): their coverage marks the DLSS bias mask (mk_draw), so DLSS takes the current picture there instead
-    // of a history it cannot follow. The list is shared like MQ's, so the chunked replay's threads take mo_lock.
-    if (D->B.st_valid && ((D->B.st.color.blend_en && !D->B.st.ds.dw) || d->instances > 1)) {
+    // Blended effects that write no depth (fog, particles, blended foliage): their coverage marks the DLSS bias mask
+    // (mk_draw), so DLSS takes the current picture there instead of the history. The list is shared like MQ's, so the
+    // chunked replay's recording threads take mo_lock around it.
+    if (D->B.st_valid && D->B.st.color.blend_en && !D->B.st.ds.dw) {
         if (ex->chunked) plat_mutex_lock(&mo_lock);
-        if (d->instances > 1) mk_draw_(ex, d, ib, ib_off);
-        else mk_draw(ex, d, ib, ib_off);
+        mk_draw(ex, d, ib, ib_off);
         if (ex->chunked) plat_mutex_unlock(&mo_lock);
         return;
     }
