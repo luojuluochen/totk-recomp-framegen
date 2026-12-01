@@ -1538,6 +1538,10 @@ DLSS_VERSION = '310.9.1'
 DLSS_URL = f'https://raw.githubusercontent.com/NVIDIA/DLSS/v{DLSS_VERSION}/lib/Windows_x86_64/rel/{DLSS_DLL}'
 DLSS_SIZE = 58956912
 DLSS_SHA256 = '3975567b8943c53acce397f2b72380092f84f162d00b0d2c7d08a1025c563983'
+DLSSG_DLL = 'nvngx_dlssg.dll'   # DLSS Frame Generation: generated images between the game's own frames
+DLSSG_URL = f'https://raw.githubusercontent.com/NVIDIA/DLSS/v{DLSS_VERSION}/lib/Windows_x86_64/rel/{DLSSG_DLL}'
+DLSSG_SIZE = 7460976
+DLSSG_SHA256 = 'ff6e90eb78b827927dff5b4ecc6b1c870c2e9bca29ed9f48c7d348cc9e170b82'
 DLSS_LICENSE = 'https://github.com/NVIDIA/DLSS/blob/main/LICENSE.txt'
 
 
@@ -1547,21 +1551,21 @@ def nvidia_rtx(host):
 
 
 class Dlss(Step):
-    """With --dlss on Windows and an NVIDIA RTX GPU: nvngx_dlss.dll next to totk.exe. A DLSS library the player put
-    there (another version) is kept. A failed download warns and is tried again on the next run; the game runs
-    without it."""
+    """With --dlss on Windows and an NVIDIA RTX GPU: nvngx_dlss.dll (DLSS/DLAA) and nvngx_dlssg.dll (frame generation)
+    next to totk.exe. A DLL the player put there (another version) is kept. A failed download warns and is tried again
+    on the next run; the game runs without it."""
 
     id = 'dlss'
 
     def key(self, ctx):
         if not getattr(ctx.options, 'dlss', False):
-            return fingerprint('dlss-1', 'off')
-        return fingerprint('dlss-1', DLSS_VERSION, DLSS_SHA256)
+            return fingerprint('dlss-2', 'off')
+        return fingerprint('dlss-2', DLSS_VERSION, DLSS_SHA256, DLSSG_SIZE, DLSSG_SHA256)
 
     def current(self, ctx, record):
         if record.get('failed'):
             return False
-        return not record.get('installed') or (ctx.dest / DLSS_DLL).is_file()
+        return not record.get('installed') or ((ctx.dest / DLSS_DLL).is_file() and (ctx.dest / DLSSG_DLL).is_file())
 
     def run(self, ctx):
         if not getattr(ctx.options, 'dlss', False):
@@ -1572,35 +1576,38 @@ class Dlss(Step):
             # The box is ticked by default, so most players without an RTX GPU never chose it: a log line, no warning
             ctx.reporter.log('dlss: no NVIDIA RTX GPU among the Vulkan devices, nothing downloaded')
             return {'skipped': 'no_rtx'}
-        rep, target = ctx.reporter, ctx.dest / DLSS_DLL
-        if target.is_file():
-            if file_sha256(target) == DLSS_SHA256:
-                return {'installed': DLSS_VERSION}
-            rep.warning('warn.dlss_kept', path=str(target))
-            return {'kept': True}
-        part = ctx.temp / (DLSS_DLL + '.part')
-        rep.progress('dlss', 'download', 0, DLSS_SIZE, 'bytes', force=True)
-        rep.log(f'dlss: {DLSS_URL} (license {DLSS_LICENSE})')
-        try:
-            part.parent.mkdir(parents=True, exist_ok=True)
-            h, done = hashlib.sha256(), 0
-            with urllib.request.urlopen(DLSS_URL, timeout=60) as r, open(part, 'wb') as f:
-                while block := r.read(1 << 20):
-                    f.write(block)
-                    h.update(block)
-                    done += len(block)
-                    rep.progress('dlss', 'download', min(done, DLSS_SIZE), DLSS_SIZE, 'bytes')
-            if done != DLSS_SIZE or h.hexdigest() != DLSS_SHA256:
-                raise OSError(f'{done} bytes, SHA-256 {h.hexdigest()[:16]}, not the expected file')
-            replace_file(part, target)
-            remove(part)
-        # urllib's errors, timeouts and a bad file; a connection cut mid-file raises http.client.IncompleteRead,
-        # which is not an OSError
-        except (OSError, http.client.HTTPException) as e:
-            remove(part)
-            rep.warning('warn.dlss_download_failed', url=DLSS_URL, detail=str(e)[:300])
-            return {'failed': True}
-        return {'installed': DLSS_VERSION}
+        rep, failed = ctx.reporter, False
+        for dll, url, size, sha in ((DLSS_DLL, DLSS_URL, DLSS_SIZE, DLSS_SHA256),
+                                    (DLSSG_DLL, DLSSG_URL, DLSSG_SIZE, DLSSG_SHA256)):
+            target = ctx.dest / dll
+            if target.is_file():
+                if file_sha256(target) == sha:
+                    continue
+                rep.warning('warn.dlss_kept', path=str(target))
+                continue
+            part = ctx.temp / (dll + '.part')
+            rep.progress('dlss', 'download', 0, size, 'bytes', force=True)
+            rep.log(f'dlss: {url} (license {DLSS_LICENSE})')
+            try:
+                part.parent.mkdir(parents=True, exist_ok=True)
+                h, done = hashlib.sha256(), 0
+                with urllib.request.urlopen(url, timeout=60) as r, open(part, 'wb') as f:
+                    while block := r.read(1 << 20):
+                        f.write(block)
+                        h.update(block)
+                        done += len(block)
+                        rep.progress('dlss', 'download', min(done, size), size, 'bytes')
+                if done != size or h.hexdigest() != sha:
+                    raise OSError(f'{done} bytes, SHA-256 {h.hexdigest()[:16]}, not the expected file')
+                replace_file(part, target)
+                remove(part)
+            # urllib's errors, timeouts and a bad file; a connection cut mid-file raises http.client.IncompleteRead,
+            # which is not an OSError
+            except (OSError, http.client.HTTPException) as e:
+                remove(part)
+                rep.warning('warn.dlss_download_failed', url=url, detail=str(e)[:300])
+                failed = True
+        return {'failed': True} if failed else {'installed': DLSS_VERSION}
 
 
 # ---- 8. clean up
