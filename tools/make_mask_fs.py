@@ -71,7 +71,7 @@ a.op('types', OpTypeFunction, t_fn, t_void)
 a.op('types', OpTypeFloat, t_f, 32)
 a.op('types', OpTypeVector, t_v4, t_f, 4)
 a.op('types', OpTypePointer, t_pout, Output, t_v4)
-a.op('types', OpConstant, t_f, c_one, f32(1.0))
+a.op('types', OpConstant, t_f, c_one, f32(0.6))
 a.op('types', OpConstantComposite, t_v4, c_vone, c_one, c_one, c_one, c_one)
 a.op('types', OpVariable, t_pout, v_out, Output)
 

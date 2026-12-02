@@ -4170,7 +4170,7 @@ static void mvobj_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSi
                     // and the draw fell back to the camera's motion, which is what showed the picture behind Link
                     // through his face. The identity match is trusted for these two banks.
                     changed = memcmp(cur, old, u->size) != 0;
-                    if (b == 5 || b == 7 || mo_similar(cur, old, u->size, &changed)) {
+                    if (b == 5 || mo_similar(cur, old, u->size, &changed)) {
                         prevb[b] = pb, have |= 1u << b, moving |= changed << b;
                         continue;
                     }
