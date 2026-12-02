@@ -3582,6 +3582,32 @@ static struct {
     uint64_t e_draws, e_pipe, e_dyn, e_push, e_pushw, e_sets, e_vb, e_setw, e_setreuse;   // emitted commands (summary)
 } MO;
 
+// TOTK_MVOBJ_INST=1 (test): instanced draws and the instance-stream bytes a last-frame copy would take, for the
+// decision on per-instance motion (the plan's stage 3). TOTK_MVOBJ_INST_FORCE=1 (test): an instanced draw whose blocks
+// did not change is drawn again anyway, which measures what redrawing all of them costs.
+static struct { uint64_t draws, streams, bytes, solid, cand, cand_bytes, cand_streams, forced, listed, listed_verts; } MI;
+static int mi_on(void) {
+    static int v = -1;
+    if (v < 0) v = rt_knob("MVOBJ_INST", "0");
+    return v;
+}
+static uint64_t mi_streams(const VkExec *ex, const p_draw_idx *d, int *nstreams) {
+    uint64_t total = 0;
+    int n = 0;
+    uint32_t inst = d->instances > 0 ? (uint32_t)d->instances : 1;
+    uint64_t first = d->base_instance > 0 ? (uint64_t)d->base_instance : 0;
+    for (int b = 0; b < 16; b++) {
+        if (!ex->pipe.vstream[b].divisor) continue;
+        const NVNbufferRange *r = &ex->vbuf[b];
+        if (!r->address || !ex->pipe.vstream[b].stride) continue;
+        uint64_t want = (first + inst) * ex->pipe.vstream[b].stride;
+        if (r->size && r->size < want) want = r->size;
+        total += want, n++;
+    }
+    if (nstreams) *nstreams = n;
+    return total;
+}
+
 // The motion draws of the frame, kept as a list while the scene replays and recorded into the replay's own command
 // buffer by vk_mvobj_execute, through the recorder thread (vk_rec.h) like every other draw: recording them straight
 // into a secondary command buffer made the driver's work for each one on the replay thread. What a draw shares with
@@ -3872,6 +3898,12 @@ static void mk_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSize 
 static void mk_draw(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSize ib_off);
 static void mvobj_draw(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSize ib_off) {
     VkExecDraw *D = ex->draw;
+    if (mi_on() && d->instances > 1) {
+        int ns = 0;
+        uint64_t by = mi_streams(ex, d, &ns);
+        MI.draws++, MI.streams += (uint64_t)ns, MI.bytes += by;
+        MI.solid += D->B.st_valid && D->B.st.ds.dt && D->B.st.ds.dw;
+    }
     // Blended effects that write no depth (fog, particles, blended foliage): their coverage marks the DLSS bias mask
     // (mk_draw), so DLSS takes the current picture there instead of the history. The list is shared like MQ's, so the
     // chunked replay's recording threads take mo_lock around it.
@@ -3957,6 +3989,19 @@ static uint32_t mo_skip(void) {
         skip = e && *e ? strtol(e, NULL, 16) : 1L << 9 | 1L << 11;
     }
     return (uint32_t)skip;
+}
+
+// The banks whose last-frame block, found by identity, is taken without mo_similar (TOTK_MVOBJ_TRUST=<hex bank mask>,
+// bit n: cn; default c5). A block the shader rewrites every frame (a skeleton, or the wind clock and object transforms
+// of vegetation) is refused by the similarity check, leaving the draw with the camera's motion; for those the identity
+// match itself is the evidence. TOTK_MVOBJ_TRUST=0x1c000 (c14-c16) is the grass test.
+static uint32_t mo_trust(void) {
+    static long trust = -2;
+    if (trust == -2) {
+        const char *e = cfg_get("TOTK_MVOBJ_TRUST");
+        trust = e && *e ? strtol(e, NULL, 16) : 1L << 5;
+    }
+    return (uint32_t)trust;
 }
 
 // Last frame's copy of a block, accepted when it is this frame's block a little changed (mo_similar,
@@ -4116,6 +4161,11 @@ static void mvobj_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSi
     }
     if (exact >= 0 && banks != (uint32_t)exact) return;
     mo_mask_note(banks, D->B.st.vs);
+    if (mi_on() && d->instances > 1) {
+        int ns = 0;
+        uint64_t by = mi_streams(ex, d, &ns);
+        MI.cand++, MI.cand_streams += (uint64_t)ns, MI.cand_bytes += by;
+    }
     // last frame's camera and blocks; held still when none of the position's blocks changed (most of the scenery)
     VkDescriptorBufferInfo cam, prevb[17];
     float jit[2] = {0, 0};
@@ -4146,11 +4196,15 @@ static void mvobj_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSi
         if (banks >> b & 1 && b != 4) key = (key ^ ex->ubo[NVN_STAGE_VS][b - 3].addr) * 0x100000001b3ull;
     uint32_t mi = (uint32_t)(key * 0xff51afd7ed558ccdull >> 51);
     uint32_t have = 0;
+    static int inst_force = -1;   // TOTK_MVOBJ_INST_FORCE=1 (test): instanced draws ignored by the still check
+    if (inst_force < 0) inst_force = rt_knob("MVOBJ_INST_FORCE", "0");
+    int forced = inst_force && d->instances > 1;
     if (memo[mi].frame == frame && memo[mi].key == key) {
-        if (!memo[mi].moving) {
+        if (!memo[mi].moving && !forced) {
             if (t0) MO.ns_still += kern_now_ns() - tp;
             return (void)MO.still++;
         }
+        if (forced && !memo[mi].moving && mi_on()) MI.forced++;
         memcpy(prevb, memo[mi].b, sizeof prevb), have = memo[mi].have;
     } else {
         MO.misses++;
@@ -4170,7 +4224,7 @@ static void mvobj_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSi
                     // and the draw fell back to the camera's motion, which is what showed the picture behind Link
                     // through his face. The identity match is trusted for these two banks.
                     changed = memcmp(cur, old, u->size) != 0;
-                    if (b == 5 || mo_similar(cur, old, u->size, &changed)) {
+                    if (mo_trust() >> b & 1 || mo_similar(cur, old, u->size, &changed)) {
                         prevb[b] = pb, have |= 1u << b, moving |= changed << b;
                         continue;
                     }
@@ -4181,10 +4235,11 @@ static void mvobj_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSi
         }
         memo[mi].frame = frame, memo[mi].key = key, memo[mi].moving = moving;
         memcpy(memo[mi].b, prevb, sizeof prevb), memo[mi].have = have;
-        if (!moving) {
+        if (!moving && !forced) {
             if (t0) MO.ns_still += kern_now_ns() - tp;
             return (void)MO.still++;
         }
+        if (!moving && forced && mi_on()) MI.forced++;
     }
     if (t0) MO.ns_part[1] += kern_now_ns() - tp, MO.n_part[1]++, tp = kern_now_ns();
     GfxShaderIo io[32];
@@ -4307,6 +4362,13 @@ int vk_mvobj_execute(VkExec *ex, uint64_t cam, VkImageView mv, VkImageView depth
     if (frames % 600 == 0) {
         char l[1400];
         int o = 0;
+        if (mi_on() && frames)
+            rt_log("vk_exec: per-object motion instances: %.0f instanced draws a frame (%.0f solid), %.1f streams, %.2f MB "
+                   "of instance data; %.0f candidates (%.2f MB, %.1f streams), %.0f forced moving; %.0f drawn again, %.0f "
+                   "vertices",
+                   (double)MI.draws / frames, (double)MI.solid / frames, (double)MI.streams / frames, MI.bytes / 1e6 / frames,
+                   (double)MI.cand / frames, MI.cand_bytes / 1e6 / frames, (double)MI.cand_streams / frames,
+                   (double)MI.forced / frames, (double)MI.listed / frames, (double)MI.listed_verts / frames);
         for (int i = 0; i < 32 && MM[i].n && o < 1300; i++)
             o += snprintf(l + o, sizeof l - o, " %#x:%llu (u%d s%d t%d)", MM[i].mask, (unsigned long long)MM[i].n, MM[i].ubo,
                           MM[i].ssbo, MM[i].tex);
@@ -4377,6 +4439,10 @@ int vk_mvobj_execute(VkExec *ex, uint64_t cam, VkImageView mv, VkImageView depth
         mo_drop();
         return 0;
     }
+    if (mi_on())
+        for (int i = 0; i < MQ.n; i++)
+            if (MQ.d[i].instances > 1)
+                MI.listed++, MI.listed_verts += (uint64_t)MQ.d[i].count * MQ.d[i].instances;
     uint64_t t0 = kern_now_ns();
     VkCommandBuffer cb = ex->cb;
     VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = mv,

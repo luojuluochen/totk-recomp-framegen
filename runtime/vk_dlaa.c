@@ -1859,10 +1859,23 @@ static void evaluate(VkExec *ex, const VkExecTarget *dst) {
     p_setp(p, "DLSS.Input.Bias.Current.Color.Mask", mk || masked ? (void *)&rk : NULL);
     p_setu(p, "DLSS.Input.Bias.Current.Color.Subrect.Base.X", 0);
     p_setu(p, "DLSS.Input.Bias.Current.Color.Subrect.Base.Y", 0);
-    static int mvflip = -1;
-    if (mvflip < 0) mvflip = rt_knob("DLSS_MV_FLIP", "1");   // NGX's motion vectors are current - previous
-    p_setf(p, "MV.Scale.X", mvflip ? -1.0f : 1.0f);
-    p_setf(p, "MV.Scale.Y", mvflip ? -1.0f : 1.0f);
+    // NGX's motion vectors are current - previous; the motion image holds previous - current per pixel. TOTK_DLSS_MV_FLIP
+    // picks the axes: "xy" or "1" (default, both), "x", "y", "none" or "0" (stage 5's per-axis A/B; a wrong axis makes
+    // the vectors point the wrong way on that axis only).
+    static int mvf[2] = {-1, -1};
+    if (mvf[0] < 0) {
+        const char *e = cfg_get("TOTK_DLSS_MV_FLIP");
+        int fx = 1, fy = 1;
+        if (!e || !*e || !strcmp(e, "1") || !strcmp(e, "xy")) fx = fy = 1;
+        else if (!strcmp(e, "0") || !strcmp(e, "none")) fx = fy = 0;
+        else if (!strcmp(e, "x")) fx = 1, fy = 0;
+        else if (!strcmp(e, "y")) fx = 0, fy = 1;
+        else if (!strcmp(e, "nx")) fx = 0, fy = 1;
+        else if (!strcmp(e, "ny")) fx = 1, fy = 0;
+        mvf[0] = fx, mvf[1] = fy;
+    }
+    p_setf(p, "MV.Scale.X", mvf[0] ? -1.0f : 1.0f);
+    p_setf(p, "MV.Scale.Y", mvf[1] ? -1.0f : 1.0f);
     p_setu(p, "DLSS.Render.Subrect.Dimensions.Width", w);
     p_setu(p, "DLSS.Render.Subrect.Dimensions.Height", h);
     p_setf(p, "DLSS.Pre.Exposure", 1.0f);
