@@ -1533,9 +1533,6 @@ class Shapes(Step):
 # NVIDIA's DLSS library, which NGX loads from the folder of totk.exe (runtime/vk_dlaa.c). The setup does not ship it:
 # with --dlss it downloads NVIDIA's own copy from the DLSS SDK repository (NVIDIA RTX SDK license) at a pinned tag and
 # checks its hash. The game runs without it; dlaa and the DLSS modes then do nothing.
-# raw.githubusercontent.com is slow or unreachable in some regions (China: tens of KB/s, resets, timeouts). The two
-# mirrors below serve the same pinned bytes through a GitHub proxy; the SHA-256 check makes them as safe as NVIDIA's
-# copy, so they are tried first and the official URL is the fallback.
 DLSS_DLL = 'nvngx_dlss.dll'
 DLSS_VERSION = '310.9.1'
 DLSS_URL = f'https://raw.githubusercontent.com/NVIDIA/DLSS/v{DLSS_VERSION}/lib/Windows_x86_64/rel/{DLSS_DLL}'
@@ -1546,14 +1543,6 @@ DLSSG_URL = f'https://raw.githubusercontent.com/NVIDIA/DLSS/v{DLSS_VERSION}/lib/
 DLSSG_SIZE = 7460976
 DLSSG_SHA256 = 'ff6e90eb78b827927dff5b4ecc6b1c870c2e9bca29ed9f48c7d348cc9e170b82'
 DLSS_LICENSE = 'https://github.com/NVIDIA/DLSS/blob/main/LICENSE.txt'
-
-
-def dlss_urls(url):
-    return (f'https://gh-proxy.com/{url}', f'https://ghfast.top/{url}', url)
-
-
-DLSS_URLS = dlss_urls(DLSS_URL)
-DLSSG_URLS = dlss_urls(DLSSG_URL)
 
 
 def nvidia_rtx(host):
@@ -1588,8 +1577,8 @@ class Dlss(Step):
             ctx.reporter.log('dlss: no NVIDIA RTX GPU among the Vulkan devices, nothing downloaded')
             return {'skipped': 'no_rtx'}
         rep, failed = ctx.reporter, False
-        for dll, urls, size, sha in ((DLSS_DLL, DLSS_URLS, DLSS_SIZE, DLSS_SHA256),
-                                     (DLSSG_DLL, DLSSG_URLS, DLSSG_SIZE, DLSSG_SHA256)):
+        for dll, url, size, sha in ((DLSS_DLL, DLSS_URL, DLSS_SIZE, DLSS_SHA256),
+                                    (DLSSG_DLL, DLSSG_URL, DLSSG_SIZE, DLSSG_SHA256)):
             target = ctx.dest / dll
             if target.is_file():
                 if file_sha256(target) == sha:
@@ -1597,33 +1586,26 @@ class Dlss(Step):
                 rep.warning('warn.dlss_kept', path=str(target))
                 continue
             part = ctx.temp / (dll + '.part')
-            ok, last_url, last_err = False, urls[-1], ''
-            for url in urls:
-                rep.progress('dlss', 'download', 0, size, 'bytes', force=True)
-                rep.log(f'dlss: {url} (license {DLSS_LICENSE})')
-                try:
-                    part.parent.mkdir(parents=True, exist_ok=True)
-                    h, done = hashlib.sha256(), 0
-                    with urllib.request.urlopen(url, timeout=60) as r, open(part, 'wb') as f:
-                        while block := r.read(1 << 20):
-                            f.write(block)
-                            h.update(block)
-                            done += len(block)
-                            rep.progress('dlss', 'download', min(done, size), size, 'bytes')
-                    if done != size or h.hexdigest() != sha:
-                        raise OSError(f'{done} bytes, SHA-256 {h.hexdigest()[:16]}, not the expected file')
-                    replace_file(part, target)
-                    remove(part)
-                    ok = True
-                    break
-                # urllib's errors, timeouts and a bad file; a connection cut mid-file raises http.client.IncompleteRead,
-                # which is not an OSError. The next URL (a mirror, then NVIDIA's own) is tried.
-                except (OSError, http.client.HTTPException) as e:
-                    remove(part)
-                    last_url, last_err = url, str(e)[:300]
-                    rep.log(f'dlss: {url} failed: {last_err[:200]}')
-            if not ok:
-                rep.warning('warn.dlss_download_failed', url=last_url, detail=last_err)
+            rep.progress('dlss', 'download', 0, size, 'bytes', force=True)
+            rep.log(f'dlss: {url} (license {DLSS_LICENSE})')
+            try:
+                part.parent.mkdir(parents=True, exist_ok=True)
+                h, done = hashlib.sha256(), 0
+                with urllib.request.urlopen(url, timeout=60) as r, open(part, 'wb') as f:
+                    while block := r.read(1 << 20):
+                        f.write(block)
+                        h.update(block)
+                        done += len(block)
+                        rep.progress('dlss', 'download', min(done, size), size, 'bytes')
+                if done != size or h.hexdigest() != sha:
+                    raise OSError(f'{done} bytes, SHA-256 {h.hexdigest()[:16]}, not the expected file')
+                replace_file(part, target)
+                remove(part)
+            # urllib's errors, timeouts and a bad file; a connection cut mid-file raises http.client.IncompleteRead,
+            # which is not an OSError
+            except (OSError, http.client.HTTPException) as e:
+                remove(part)
+                rep.warning('warn.dlss_download_failed', url=url, detail=str(e)[:300])
                 failed = True
         return {'failed': True} if failed else {'installed': DLSS_VERSION}
 

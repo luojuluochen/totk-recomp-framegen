@@ -18,8 +18,7 @@
 // Wind on FIFO and G-SYNC). So each present waits on the timeline until the GPU is done: the generated picture once
 // the frame is drawn (and not before the pacer's display time), the game's half the smoothed interval between
 // generated pictures after it, as AMD's frame interpolation swapchain and Savage Wind's present_wait_turn do. The game
-// draws at the frame limit divided by the pictures it shows meanwhile (frame_rate.c frame_step_cap_ns). The spacing is
-// ported
+// draws at half the frame limit meanwhile (frame_rate.c frame_step_cap_ns, gfx_frame_gen_live). The spacing is ported
 // from Savage Wind (https://github.com/Revivedx/SavageWindRecomp @ bf6146c14c37fee8781a601e5a544b93dff6d75e, MIT,
 // Copyright (c) 2026 Revivedx and the Savage Wind Recomp contributors, Copyright (c) 2026 Peiikai),
 // runtime/nvn/vulkan/device.c present_wait_turn.
@@ -70,7 +69,6 @@ static void wait_until(uint64_t at) {
 
 // ---- Frame generation's presents (present thread only)
 static volatile int32_t fg_live;   // the last frame went out with a generated picture before it (gfx_frame_gen_live)
-static volatile int32_t dlssg_live;   // the present queue's last job carried DLSS-G generated images (vk_dlssg_evaluate)
 int gfx_frame_gen_live(void) { return __atomic_load_n(&fg_live, __ATOMIC_RELAXED); }
 int gfx_frame_gen_images(void) { return vk_dlssg_images_per_frame(); }   // the configured multiplier while DLSS-G is on
 
@@ -123,7 +121,7 @@ static void fs_log(const FgStats *s, const char *what) {
 // A present at now of kind k (FS_GEN_REAL: the game's frame after a generated picture; FS_REAL_GEN: a generated
 // picture; FS_ALL: a frame alone)
 static void fs_present(uint64_t now, int k) {
-    if (!vk_fg_active() && !__atomic_load_n(&dlssg_live, __ATOMIC_RELAXED)) return;
+    if (!vk_fg_active()) return;
     if (frame_step_world_us() <= 0) {   // (the title screen and the first load: not counted)
         fs_last = 0;
         return;
@@ -188,7 +186,6 @@ static void present_main(void *arg) {
         PresentJob j = job;
         pending = 0;
         busy = 1;
-        __atomic_store_n(&dlssg_live, j.interp_n > 0, __ATOMIC_RELAXED);   // for fs_present (DLSS-G's pictures)
         plat_cond_broadcast(&pcv);
         plat_mutex_unlock(&pl);
         if (j.interp_n > 0) {
@@ -200,7 +197,6 @@ static void present_main(void *arg) {
                 vk_present_blit(j.interp[i], VK_IMAGE_LAYOUT_GENERAL, j.format, j.w, j.h, j.has_crop ? j.crop : NULL);
                 if (at) wait_until(at);
                 vk_present_flip();
-                fs_present(kern_now_ns(), FS_REAL_GEN);   // a generated picture (DLSS-G)
             }
         }
         if (flight_on) vk_thumbs_frame(j.frame);
@@ -224,7 +220,7 @@ static void present_main(void *arg) {
         } else {
             wait_until(j.at);
             fs_last_gen = 0;   // (the next generated picture starts the spacing anew)
-            fs_present(kern_now_ns(), j.interp_n > 0 ? FS_GEN_REAL : FS_ALL);
+            fs_present(kern_now_ns(), FS_ALL);
         }
         uint64_t t1 = kern_now_ns();
         if (!pair) vk_present_flip();

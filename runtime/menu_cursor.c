@@ -187,12 +187,12 @@ enum { SM_COUNT = 0x8, SM_SCREENS = 0x10 };
 #define DIALOGUE_SCREEN "MessageDialog_00"   // the box a character's lines and the game's messages are shown in
 #define DIALOGUE_GAP_MS 500                  // how long after the box closed a click is still the dialogue's
 static uint64_t dialogue_scr;                // game thread only
-static int map_open(int *strip, int *camera, int *shortcut) {
+static int map_open(int *strip, int *camera) {
     uint64_t sm = screen_mgr();
     if (!sm) return 0;
     int32_t n = (int32_t)rd32(sm + SM_COUNT);
     uint64_t arr = rd64(sm + SM_SCREENS);
-    *strip = *camera = *shortcut = 0;
+    *strip = *camera = 0;
     if (n <= 0 || n > 1024 || !ok_at(arr, 8ull * (uint64_t)n)) return 0;
     const char *e = cfg_get("TOTK_MENU_CURSOR_LOG");
     int verbose = e && !strcmp(e, "1"), pad = 0, map = 0, bg = 0, pointer = 0;
@@ -210,9 +210,6 @@ static int map_open(int *strip, int *camera, int *shortcut) {
         if (!strcmp(nm, DIALOGUE_SCREEN)) dialogue_scr = scr;
         pointer |= !strcmp(nm, "CameraPointer_00");
         *strip |= !strcmp(nm, "ShortCut_00");
-        // The L ability wheel (ShortCutMainItem_00) and the D-pad strips (ShortCut_00) are stick menus without a focus
-        // box: input.c's mouse selectors need to know they are open without one (menu_cursor_shortcut).
-        *shortcut |= !strcmp(nm, "ShortCut_00") || !strcmp(nm, "ShortCutMainItem_00");
         if (!verbose) continue;
         for (const char *c = nm; *c; c++) h = (h ^ (uint8_t)*c) * 1099511628211ull;
         if (len < sizeof list - 64) len += (size_t)snprintf(list + len, sizeof list - len, "%s%s", len ? " " : "", nm);
@@ -323,7 +320,6 @@ static volatile int32_t g_map;       // the Purah Pad's map is open (not the Sco
 static volatile int32_t g_dialogue;  // a dialogue box is on screen and TOTK_DIALOGUE_CLICK is on: left B, right A
 static volatile int32_t g_menu;      // a menu screen has the focus box, from either device (the scroll wheel's steps)
 static volatile int32_t g_strip;     // a D-pad strip's screen is open (the scroll wheel's steps along it)
-static volatile int32_t g_shortcut;  // the L ability wheel or a D-pad strip is open (input.c's mouse selectors)
 static volatile int32_t g_camera;    // the Purah Pad's camera is open (the scroll wheel zooms it)
 
 int menu_cursor_pointer(void) { return __atomic_load_n(&g_pointer, __ATOMIC_RELAXED); }
@@ -388,15 +384,14 @@ void menu_cursor_poll(uint64_t *buttons) {
         __atomic_store_n(&g_dialogue, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&g_menu, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&g_strip, 0, __ATOMIC_RELAXED);
-        __atomic_store_n(&g_shortcut, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&g_camera, 0, __ATOMIC_RELAXED);
         return;
     }
     // The open screens are scanned every 100 ms, not at every pad read: each screen costs memory queries
     uint64_t now = plat_now_ms();
     static uint64_t map_at;
-    static int map, map_logged, dialogue_logged, strip, camera, shortcut;
-    if (!map_at || now - map_at >= 100) map_at = now, map = map_open(&strip, &camera, &shortcut);
+    static int map, map_logged, dialogue_logged, strip, camera;
+    if (!map_at || now - map_at >= 100) map_at = now, map = map_open(&strip, &camera);
     // Between two lines of a conversation the game closes the box and opens it again, so a click made in that gap still
     // counts as dialogue for DIALOGUE_GAP_MS after the box was last open. The first clicks after a conversation fall
     // in it too and are B or A, as they are for a player who taps the button through the last line.
@@ -422,12 +417,10 @@ void menu_cursor_poll(uint64_t *buttons) {
         __atomic_store_n(&g_map, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&g_menu, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&g_strip, 0, __ATOMIC_RELAXED);
-        __atomic_store_n(&g_shortcut, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&g_camera, 0, __ATOMIC_RELAXED);
         return;
     }
     __atomic_store_n(&g_strip, strip, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_shortcut, shortcut, __ATOMIC_RELAXED);
     __atomic_store_n(&g_camera, camera, __ATOMIC_RELAXED);
     Focus f = focus_now();
     char nm[48] = "";
@@ -501,9 +494,6 @@ void menu_cursor_poll(uint64_t *buttons) {
 // selectors: L also soothes the horse and turns menu tabs, the D-pad does other things too.
 int menu_cursor_shortcut(void) {
     if (!enabled()) return -1;
-    // The wheel and the strips are stick menus without a focus box: the screen scan above sees them, focus_now does
-    // not. Without this the L selector fell back to the stick emulation (its motion decayed; a held direction did not).
-    if (__atomic_load_n(&g_shortcut, __ATOMIC_RELAXED)) return 1;
     Focus f = focus_now();
     char nm[48] = "";
     if (f.screen) layout_name(f.screen, nm, sizeof nm);

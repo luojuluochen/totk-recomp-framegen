@@ -584,7 +584,7 @@ static struct Size *size_for(VkCommandBuffer cb, uint32_t w, uint32_t h, uint32_
     }
     if ((out && !image2d(ow, oh, VK_FORMAT_R16G16B16A16_SFLOAT, u, &e->out, &e->out_mem, &e->out_view)) ||
         !image2d(w, h, VK_FORMAT_R16G16_SFLOAT, u | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, &e->mv, &e->mv_mem, &e->mv_view) ||
-        !image2d(w, h, VK_FORMAT_R8_UNORM, u8 | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, &e->mask, &e->mask_mem, &e->mask_view) ||
+        !image2d(w, h, VK_FORMAT_R8_UNORM, u8, &e->mask, &e->mask_mem, &e->mask_view) ||
         !image2d(w, h, VK_FORMAT_R8_UNORM, u8, &e->chars[0], &e->chars_mem[0], &e->chars_view[0]) ||
         !image2d(w, h, VK_FORMAT_R8_UNORM, u8, &e->chars[1], &e->chars_mem[1], &e->chars_view[1])) {
         free_size(e);   // the slot is free again, not an entry without its images
@@ -896,21 +896,6 @@ static int mv_pass(VkExec *ex, struct Size *e, VkImageView zv, float jx, float j
     if (rejit) full_barrier(cb);
     if (vk_mvobj_execute(ex, D.cam_addr, e->mv_view, zv, D.depth.format, w, h)) full_barrier(cb);
     if (rejit && unj_put(cb, cb_bytes, osx, osy, cam.buffer, cam.offset)) full_barrier(cb);
-    // The blended effects' coverage into the same bias mask (vk_exec_draw.c vk_maskobj_execute): DLSS takes the current
-    // picture where they are drawn instead of the history. Without the characters' mask this frame the mask starts empty.
-    static int full = -1;
-    if (full < 0) full = rt_knob("MASK_FULL", "0");   // TOTK_MASK_FULL=1 (test): the whole picture trusts this frame
-    if (full || !use) {
-        VkClearColorValue zc;
-        memset(&zc, 0, sizeof zc);
-        if (full) zc.float32[0] = 1.0f;
-        VkImageSubresourceRange ar = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vkCmdClearColorImage(cb, e->mask, VK_IMAGE_LAYOUT_GENERAL, &zc, 1, &ar);
-        full_barrier(cb);
-    }
-    int geombias = vk_maskobj_execute(ex, e->mask_view, w, h);
-    if (full) geombias = 1;
-    if (geombias) full_barrier(cb);
     if (T.on > 0) T.cpu_mv += kern_now_ns() - c0;
     times_mark(cb, T_OBJ);
     if (T.on > 0) T.used[T.slot] = 1;   // the DLSS marks follow in evaluate
@@ -918,7 +903,7 @@ static int mv_pass(VkExec *ex, struct Size *e, VkImageView zv, float jx, float j
     D.mv_frames++;
     if (use) e->chars_cur ^= 1, e->chars_ok = 1, D.masked++;
     else e->chars_ok = 0;
-    *masked = use || geombias;
+    *masked = use;
     return 1;
 }
 
@@ -1803,11 +1788,6 @@ static void evaluate(VkExec *ex, const VkExecTarget *dst) {
         // value (a 64x64 patch at 30.79 without DLAA read 30.09-30.79 frame to frame with AutoExposure and 30.4-30.7,
         // steady, without it). Without it DLSS takes the exposure as 1.
         p_seti(p, "DLSS.Feature.Create.Flags", (1 << 0) | (1 << 1) | (D.fixed_exposure ? 0 : 1 << 6));
-        // The scene depth is reversed (near 1, far 0): DLSS-G and DLSS-NR are told so; the supersampling feature was
-        // not, so DLSS read the sky, at depth 0, as the nearest thing and the history of everything behind it moved.
-        static int dvi = -1;
-        if (dvi < 0) dvi = rt_knob("DLSS_DEPTH_INV", "1");   // test: which direction NGX reads the scene depth in
-        p_seti(p, "DepthInverted", dvi);
         p_seti(p, "DLSS.Enable.Output.Subrects", 0);
         // The model per mode (NVSDK_NGX_DLSS_Hint_Render_Preset: 1 A ... 11 K, 12 L, 13 M), as NVIDIA recommends for
         // DLSS 4.5 (310.x): K (transformer) for DLAA, Quality and Balanced, M for Performance, L for Ultra Performance.
@@ -1859,23 +1839,8 @@ static void evaluate(VkExec *ex, const VkExecTarget *dst) {
     p_setp(p, "DLSS.Input.Bias.Current.Color.Mask", mk || masked ? (void *)&rk : NULL);
     p_setu(p, "DLSS.Input.Bias.Current.Color.Subrect.Base.X", 0);
     p_setu(p, "DLSS.Input.Bias.Current.Color.Subrect.Base.Y", 0);
-    // NGX's motion vectors are current - previous; the motion image holds previous - current per pixel. TOTK_DLSS_MV_FLIP
-    // picks the axes: "xy" or "1" (default, both), "x", "y", "none" or "0" (stage 5's per-axis A/B; a wrong axis makes
-    // the vectors point the wrong way on that axis only).
-    static int mvf[2] = {-1, -1};
-    if (mvf[0] < 0) {
-        const char *e = cfg_get("TOTK_DLSS_MV_FLIP");
-        int fx = 1, fy = 1;
-        if (!e || !*e || !strcmp(e, "1") || !strcmp(e, "xy")) fx = fy = 1;
-        else if (!strcmp(e, "0") || !strcmp(e, "none")) fx = fy = 0;
-        else if (!strcmp(e, "x")) fx = 1, fy = 0;
-        else if (!strcmp(e, "y")) fx = 0, fy = 1;
-        else if (!strcmp(e, "nx")) fx = 0, fy = 1;
-        else if (!strcmp(e, "ny")) fx = 1, fy = 0;
-        mvf[0] = fx, mvf[1] = fy;
-    }
-    p_setf(p, "MV.Scale.X", mvf[0] ? -1.0f : 1.0f);
-    p_setf(p, "MV.Scale.Y", mvf[1] ? -1.0f : 1.0f);
+    p_setf(p, "MV.Scale.X", 1.0f);
+    p_setf(p, "MV.Scale.Y", 1.0f);
     p_setu(p, "DLSS.Render.Subrect.Dimensions.Width", w);
     p_setu(p, "DLSS.Render.Subrect.Dimensions.Height", h);
     p_setf(p, "DLSS.Pre.Exposure", 1.0f);
