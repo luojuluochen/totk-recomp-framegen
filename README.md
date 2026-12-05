@@ -13,9 +13,13 @@ frame-rate work described below.
 ## This fork: frame-rate work
 
 This fork (luojuluochen/totk-recomp-framegen, main) is a derivative of upstream TotK Recomp whose changes aim at the frame
-rate on high-refresh displays: NVIDIA DLSS Frame Generation on top of the current main branch, the stability fixes the
-unmerged draft needed to run for hours, and a frame limit that the frame generator cannot overrun. The frame generation
-integration comes from the draft in upstream issue #1069 (al4xdev, MIT); the fixes and the overlay change are ours.
+rate on high-refresh displays: NVIDIA DLSS Frame Generation, the stability fixes the unmerged draft needed to run for
+hours, and a frame limit that the frame generator cannot overrun. The frame generation integration comes from the draft
+in upstream issue #1069 (al4xdev, MIT); the fixes and the overlay change are ours.
+
+As of 0.5.1 (2026-12-05) main is the stable desktop code merged with upstream 0.5.1: upstream's AMD FSR 4, AMD
+Anti-Lag 2, the plugin system for mods, the 4:3 to 32:9 interface shapes and the 12-language setup and menu are in,
+next to the fork's own DLSS Frame Generation, FidelityFX SSSR reflections, ray-traced shadows and DLSS-NR denoising.
 
 ### Frame-rate changes
 
@@ -117,9 +121,13 @@ Adjust these to the hardware; they are in the menu (F1, the Screen tab) or in to
 
 ### 中文说明
 
-这个 fork 基于上游 TotK Recomp，主要解决高刷新率下的帧率问题：把未合并的 DLSS 帧生成草案移植到最新 main，并修复了它
-跑几分钟就会 VK_ERROR_DEVICE_LOST 的两处问题（场景尺寸变化时重建 NGX 特征、释放生成图前排空呈现线程），同时让帧上限
-按倍率计算、完整性能面板也显示绘制/显示帧率。
+这个 fork 基于上游 TotK Recomp，主要解决高刷新率下的帧率问题：内建 DLSS 帧生成，并修复了草案跑几分钟就会
+VK_ERROR_DEVICE_LOST 的两处问题（场景尺寸变化时重建 NGX 特征、释放生成图前排空呈现线程），同时让帧上限按倍率计算、
+完整性能面板也显示绘制/显示帧率。
+
+从 0.5.1（2026-12-05）起，main 是稳定版桌面代码与上游 0.5.1 的合并：上游的 AMD FSR 4、AMD Anti-Lag 2、mod 插件
+系统、4:3 到 32:9 的界面形状与 12 种语言的安装器和菜单都已并入，同时保留本 fork 的 DLSS 帧生成、FidelityFX SSSR
+反射、光追阴影与 DLSS-NR 降噪。
 
 ## Status
 
@@ -134,6 +142,8 @@ Report problems as issues, following [CONTRIBUTING.md](CONTRIBUTING.md).
 - Takes NSP and XCI game files, and compressed NSZ and XCZ as they are: the setup unpacks them itself
 - 60 fps by default; up to 144 fps or the monitor's refresh rate (experimental)
 - Custom resolutions (1080p, 2k...), supersampling and AMD FSR 1 upscaling
+- NVIDIA DLSS Frame Generation (DLSS-G) on RTX 40 series and newer with nvngx_dlssg.dll: 2x to 6x pictures for each
+  frame the game draws, with the fork's fixes for the device-lost crashes and for the frame limit
 - NVIDIA DLSS / DLAA on RTX GPUs: the setup downloads nvngx_dlss.dll from NVIDIA's DLSS SDK repository
   (github.com/NVIDIA/DLSS, NVIDIA RTX SDK license) when it finds an RTX GPU; untick it in the setup to skip it
 - AMD FSR 3.1 on any GPU, and AMD FSR 4 on Windows on the Radeon GPUs AMD's FSR SDK libraries support, in the same
