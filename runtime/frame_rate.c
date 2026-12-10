@@ -160,19 +160,15 @@ uint64_t frame_step_cap_ns(void) {
     double hz = limit_hz ? limit_hz : gfx_window_refresh_hz();
     if (hz < LIMIT_MIN_HZ) hz = 60;   // display rate unknown (no window yet)
     if (hz > LIMIT_MAX_HZ) hz = LIMIT_MAX_HZ;
-    // Frame generation (vk_backend.c present_pair) shows two pictures for each frame the game draws: the limit counts
-    // the pictures shown and the game draws half, 30 at least (Savage Wind's framepace_period_ns, PR #1089). Only
-    // while the last frame went out with a generated picture: a menu or a fade, which has none, keeps the whole limit.
-    // The real-time step follows the game's presents (frame_step_present), so it is the drawn frames' interval.
-    // DLSS Frame Generation (vk_backend.c present_main) shows 2 to 6 pictures per drawn frame: the limit counts the
-    // pictures shown, so the game draws hz / pictures. 1 in every other case, the whole limit then.
-    int imgs = gfx_frame_gen_images();
-    if (imgs > 1) hz = hz / imgs < LIMIT_MIN_HZ ? LIMIT_MIN_HZ : hz / imgs;
-    else if (gfx_frame_gen_live()) hz = hz / 2 < LIMIT_MIN_HZ ? LIMIT_MIN_HZ : hz / 2;
-    static int logged_imgs = -1;
-    if (imgs != logged_imgs) {
-        logged_imgs = imgs;
-        rt_log("frame rate: %d picture(s) a game frame, drawing at %.1f Hz", imgs, hz);
+    // Frame generation (vk_backend.c present_group) shows several pictures for each frame the game draws: the limit
+    // counts the pictures shown and the game draws its share (half for FSR 3, a quarter for DLSS at 4x), 30 at least
+    // (Savage Wind's framepace_period_ns, PR #1089). Only while the last frame went out with a generated picture: a
+    // menu or a fade, which has none, keeps the whole limit. The real-time step follows the game's presents
+    // (frame_step_present), so it is the drawn frames' interval.
+    if (gfx_frame_gen_live()) {
+        int f = gfx_frame_gen_factor();
+        if (f < 2) f = 2;
+        hz = hz / f < LIMIT_MIN_HZ ? LIMIT_MIN_HZ : hz / f;
     }
     return (uint64_t)(1e9 / hz + 0.5);
 }
@@ -279,6 +275,7 @@ static void world_clock(double dt, double step) {
                (unsigned long long)presents, rt_guest_start_ns ? (kern_now_ns() - rt_guest_start_ns) / 1e9 : 0.0, p[0],
                p[1], p[2]);
         atomic_store_explicit(&world_us, 0, memory_order_relaxed);
+        cfg_boot_ok();   // the start reached the world: the next start is not a fallback
         return;
     }
     if (!step_word) step = dt > STEP_MAX_S ? STEP_MAX_S : dt;   // whole-vsync steps: the display time stands in

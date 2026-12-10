@@ -20,11 +20,16 @@
 # Frame queue: the game starts a frame while the previous one waits for its display time, so a frame that runs long
 # still makes its turn. Far fewer dropped frames at the limit for up to one frame more input delay. Takes effect at once.
 # frame_queue = 0
-# Frame generation: off, or fsr3 (AMD FSR 3 frame interpolation). A generated picture goes on screen between each two
-# the game draws: twice the pictures, the game at half of fps_limit (the limit counts the pictures shown), the controls
-# about half a frame later. For displays of 120 Hz and more; off with DLSS, FSR (scene_upscaler) or HDR, and in
-# menus and fades. Applies at once.
+# Frame generation: off, fsr3 (AMD FSR 3 frame interpolation) or dlssg (NVIDIA DLSS frame generation, NGX's own
+# feature with nvngx_dlssg.dll from NVIDIA's DLSS SDK next to the executable). A generated picture goes on screen
+# between each two the game draws (FSR 3: one, twice the pictures; DLSS: one to three, 2x to 4x on RTX 50), the game
+# at its share of fps_limit (the limit counts the pictures shown), the controls later. For displays of 120 Hz and more;
+# off with HDR output (hdr = 1) and in menus and fades. FSR 3 works with FSR 3.1 and FSR 4 (scene_upscaler) and with
+# replay_workers; DLSS runs beside DLSS, FSR 3.1 or FSR 4 as the scene upscaler, and applies after a restart.
 # frame_gen = off
+# DLSS frame generation: generated pictures for each the game draws, 1 to 3 (2x to 4x). More needs a faster GPU. Only
+# with frame_gen = dlssg. Applies at once.
+# fg_mult = 1
 # Real-time frame step: game speed follows the clock instead of the frame count.
 # realtime = 1
 # Cloth simulation on the real-time clock. Needs realtime = 1.
@@ -74,7 +79,8 @@
 # replay_queue_write_texels = 1
 # Record each large submission in chunks on this many threads (0 to 16; 0 = one thread, the default). The chunks go to
 # the GPU in order. In the town at 4K on an RTX 5070, 4 cut the replay from 8.2 to 4.5 ms a frame (71 to 79 fps); more
-# threads add little. Needs 8 or more logical processors to help. Contact shadows and DLSS (dlaa = 1) run in chunks too.
+# threads add little. Needs 8 or more logical processors to help. Contact shadows, the scene upscaler and frame
+# generation run in chunks too.
 # Read at start.
 # replay_workers = 0
 # EXPERIMENTAL, THE GAME CRASHES WITH 1. 1 lifts the virtual core gate: guest threads run without the console's limit
@@ -159,6 +165,8 @@
 # ability_guard = 1
 # A model scene report row with an out-of-range index is skipped for that frame (1.4.3 only).
 # report_guard = 1
+# An Autobuild preview of a blueprint holding an actor (such as Ganondorf) skips a flag it has no object for (1.2.1 only).
+# autobuild_guard = 1
 
 # Render fixes.
 # Wait for the game to finish rewriting level-of-detail data before the GPU reads it: stops objects flashing in the
@@ -256,11 +264,11 @@
 # and output_res, with the selected button prompts. full creates no capped layouts. After changing this setting,
 # prepare a missing layout in the Screen tab or rerun setup, then restart. A missing capped folder keeps the full HUD.
 # hud_width = full
-# 3D render scale: the scene's size relative to the game resolution, game (5/6, the game's own 1600x900 at 1080p) or
-# a percentage (25 to 400); above 100 supersamples the scene (anti-aliasing). The scene stays within 8192 pixels a side
-# and within a texture heap under 2 GiB (8192x2304 at most on a 5120x1440 output); the log says when it is smaller.
-# Read at start.
-# render_scale = game
+# 3D render scale: the scene's size relative to the game resolution, a percentage (25 to 400; the menu's slider goes
+# 25 to 200, the game's own is 83 %). Above 100 supersamples the scene (anti-aliasing). Lower values save video memory
+# and GPU time, which matters with a 4K texture pack. The scene stays within 8192 pixels a side and within a texture
+# heap under 2 GiB (8192x2304 at most on a 5120x1440 output); the log says when it is smaller. Read at start.
+# render_scale = 83
 # Dynamic resolution: 1 lets the game lower the scene to 90 or 80 % of that size, 0 keeps it at 100 %. The game decides
 # by a cost estimate made for the Switch, which grows with the scene's width and ignores how fast your GPU is: a
 # scene wider than about 3000 pixels can drop to 80 % on any GPU. 1 is the default. 1.1.0, 1.2.1 and 1.4.3. Changes in
@@ -292,14 +300,17 @@
 # are raised; shadow maps, data maps and screen-sized buffers keep the game's setting. Read at start.
 # aniso = game
 # Colour adjustment of the picture, HUD included, before it is scaled to the window: brightness (-30 to 30, added in %),
-# contrast and saturation (70 to 150 and 50 to 200 %), gamma (0.8 to 1.2, below 1 brightens dark tones). At 0, 100,
-# 100 and 1 nothing runs. color_preset is the menu's profile (default, vivid, clarity, custom), which sets the four.
-# Changes while the game runs take effect at once.
+# contrast and saturation (70 to 150 and 50 to 200 %), gamma (0.8 to 1.2, below 1 brightens dark tones), a green/magenta
+# tint (-100 to 100: below 0 turns magenta, above 0 green) and a haze veil (0 to 100, the lifted black of a foggy scene
+# taken out; the game's own fog stays). At 0, 100, 100, 1, 0 and 0 nothing runs. color_preset is the menu's profile
+# (default, vivid, clarity, custom), which sets the first four. Changes while the game runs take effect at once.
 # color_preset = default
 # color_brightness = 0
 # color_contrast = 100
 # color_saturation = 100
 # color_gamma = 1
+# color_tint = 0
+# color_fog = 0
 # Sun shadow map size: game (the game's own, which changes with the view and drops to about 400 near the ground, so
 # leaf shadows look blocky and jump) or a fixed 256, 512, 768, 1024, 1536 or 2048. Above 960 the texture heap grows with
 # it. 256 is coarser than the game's own and is for integrated GPUs short of memory bandwidth. Read at start.
@@ -326,6 +337,10 @@
 # short way toward the sun through the depth buffer and darkens where something close blocks it, adding the small
 # shadows at feet, under stones and in grass that the shadow maps miss. Read at start.
 # contact_shadows = 0
+# Screen-space reflections (AMD FidelityFX SSSR), strength in percent (0 = off, 200 the strongest): wet ground, stone,
+# metal and glass reflect what is on screen. Made at the scene's composite from the linear depth and added before the
+# upscaler; costs GPU time. Changes while the game runs take effect at once.
+# sssr = 0
 # Soft sun shadows (PCSS), percent of the default penumbra width (0 to 200; 0 = the game's own four-tap filter): sharp
 # where an object meets the ground and softer the further its shadow falls. The blur keeps its width on the ground
 # from one shadow cascade to the next, so it does not step up where a farther cascade begins. Done in the translated
@@ -341,8 +356,9 @@
 # quality and down) pays where the GPU limits the frame rate: integrated GPUs, weak cards, 4K output; where the CPU
 # limits it, its own GPU and CPU time make the game slower. An engine that cannot run here leaves the game's own scaling
 # in place. The HUD is drawn after it, at the output size, and is not touched. The present's upscaler and sharpness
-# below still scale the game image to the window. Frame generation stays off with fsr3 and fsr4. Read at start. Without
-# this line, dlaa = 1 (the older switch) means dlss.
+# below still scale the game image to the window. Frame generation (frame_gen) interpolates the upscaled picture with
+# fsr3, fsr4 and dlssg (DLSS: NGX's own frame generation, beside the DLSS, FSR 3.1 or FSR 4 upscaler). Read at start.
+# Without this line, dlaa = 1 (the older switch) means dlss.
 # scene_upscaler = off
 # The older DLSS switch, read only when scene_upscaler is not set: 1 is scene_upscaler = dlss.
 # dlaa = 0
@@ -387,17 +403,6 @@
 # Anti-Lag 2 (VK_AMD_anti_lag: Mesa RADV, AMD's Windows driver) on a GPU without Reflex. On a GPU with neither the
 # setting does nothing. Frames are held to the frame limit the pacer uses. Read at start.
 # reflex = off
-# NVIDIA DLSS Frame Generation (DLSS-G) for RTX 40 series and newer GPUs: a generated image is shown between the frames
-# the game renders. Needs dlaa = 1 and nvngx_dlssg.dll from NVIDIA's DLSS SDK next to totk.exe; without them the
-# setting does nothing. Best tried with hdr = 0, a display without VRR (G-SYNC, FreeSync) and vsync on (vk_present = fifo):
-# with HDR on the generated images wash out over bright clouds, and with VRR on they leave in bursts (uneven motion).
-# The images are unevenly spaced with Vulkan and this port does not pace them yet; vsync on evens most of it out.
-# Above 4x the generated images show artifacts. vk_present = mailbox becomes fifo while it is on.
-# Changes while the game runs take effect at once.
-# dlss_fg = 0
-# Images shown for each game frame with dlss_fg = 1: 2 to 6 (2 generates one image, 6 generates five). Beyond the
-# display's refresh rate the extra images cannot be shown.
-# dlss_fg_x = 2
 # The game's own FXAA after the post effects; with DLAA on it is not needed. Changes while the game runs take effect at
 # once.
 # fxaa = 1

@@ -8,7 +8,7 @@ release) only --dest is needed: --lang defaults to the recorded language, and th
 extraction has to run again. Prints JSON events on stdout (events.py). Exit code: 0 done, 1 failed, 2 bad command
 line, 3 cancelled (Ctrl+C or Ctrl+Break).
 
---dlss downloads NVIDIA's DLSS library (nvngx_dlss.dll) from NVIDIA's DLSS SDK repository into the install folder on
+--dlss downloads NVIDIA's DLSS libraries (nvngx_dlss.dll for upscaling, nvngx_dlssg.dll for frame generation) from NVIDIA's DLSS SDK repository into the install folder on
 Windows with an NVIDIA RTX GPU (steps.py, Dlss). --fsr downloads AMD's FSR loader and upscaler
 (amd_fidelityfx_loader_vk.dll, amd_fidelityfx_upscaler_vk.dll) from AMD's FSR SDK repository into the install folder on
 Windows, for scene_upscaler = fsr4; the libraries decide which GPUs get FSR 4 (steps.py, Fsr).
@@ -51,8 +51,9 @@ def main(argv=None):
     ap.add_argument('--temp', type=Path, help='temp folder (default: build-cache/work in the install folder on Windows, '
                                               '.setup-temp there on Linux, build/install-temp in a repository)')
     ap.add_argument('--verify', action='store_true', help='hash every kept file, also those this release made')
-    ap.add_argument('--dlss', action='store_true', help="download NVIDIA's nvngx_dlss.dll (NVIDIA RTX SDK license) next "
-                                                      'to the game, for dlaa and the DLSS modes')
+    ap.add_argument('--dlss', action='store_true', help="download NVIDIA's nvngx_dlss.dll and nvngx_dlssg.dll (NVIDIA "
+                                                      'RTX SDK license) next to the game, for dlaa, the DLSS modes and '
+                                                      'DLSS frame generation')
     ap.add_argument('--fsr', action='store_true', help="download AMD's FSR loader and upscaler DLLs (AMD FSR SDK "
                                                      'license) next to the game, for scene_upscaler = fsr4')
     args = ap.parse_args(argv)

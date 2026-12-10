@@ -10,7 +10,6 @@
 #include "host.h"
 #include "memx.h"
 #include "vk.h"
-void cfg_auto_preset(VkPhysicalDevice phys);
 #include "platform/platform.h"
 #include "vk_dlaa.h"
 #include "vk_fg.h"
@@ -136,7 +135,7 @@ static void mesa_cache_beside_exe(void) {
 
 static int create_instance(void) {
     mesa_cache_beside_exe();
-    const char *ext[64];
+    const char *ext[12];
     uint32_t n_ext = (uint32_t)gfx_window_vk_extensions(ext, 7);
     const char *layers[] = {"VK_LAYER_KHRONOS_validation"};
     int validate = cfg_bool("TOTK_VK_VALIDATION");
@@ -149,7 +148,7 @@ static int create_instance(void) {
     if (validate || ab_want) ext[n_ext++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
     if (vk_hdr_wanted() && instance_ext_present(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME))   // HDR10 surface formats
         ext[n_ext++] = VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME;
-    vk_dlaa_instance_exts(ext, &n_ext, 48);
+    vk_dlaa_instance_exts(ext, &n_ext, 12);
     VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "TotK Recomp",
                              .pEngineName = "TotK Recomp", .apiVersion = VK_API_VERSION_1_3};
     VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app,
@@ -289,8 +288,6 @@ typedef struct {
     VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR lr;
     VkPhysicalDeviceAddressBindingReportFeaturesEXT abr;
     VkPhysicalDevicePresentIdFeaturesKHR pid;
-    VkPhysicalDeviceAccelerationStructureFeaturesKHR as;   // TOTK_RT (vk_rt.c)
-    VkPhysicalDeviceRayQueryFeaturesKHR rq;
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop;   // FSR 4 (vk_ffx.c)
 #ifdef VK_EXT_SHADER_FLOAT8_EXTENSION_NAME
     VkPhysicalDeviceShaderFloat8FeaturesEXT f8;          // FSR 4 (vk_ffx.c)
@@ -303,7 +300,7 @@ static int create_device(void) {
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, NULL);
     VkExtensionProperties *ep = calloc(ne ? ne : 1, sizeof *ep);
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, ep);
-    const char *ext[96];
+    const char *ext[52];
     uint32_t n_ext = 0;
     for (size_t i = 0; i < sizeof k_required_ext / sizeof *k_required_ext; i++) ext[n_ext++] = k_required_ext[i];
     // VK_EXT_external_memory_host is optional: without it (or with TOTK_VK_NO_HOST_IMPORT=1, which tests that path on
@@ -354,8 +351,7 @@ static int create_device(void) {
         CHAIN(fbl, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT);
         CHAIN(lr, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR);
     }
-    // NGX's or FSR 4's; the twelve slots after it stay for the optional extensions below
-    vk_dlaa_device_exts(g_vk.instance, g_vk.phys, ep, ne, ext, &n_ext, 52);
+    vk_dlaa_device_exts(g_vk.instance, g_vk.phys, ep, ne, ext, &n_ext, 40);   // NGX's or FSR 4's; the twelve slots after it stay for the nine below
     // FSR 4's shader extensions (vk_ffx_device_exts) are enabled with their features, as far as the driver reports them
     for (uint32_t i = 0; i < n_ext; i++) {
         if (!strcmp(ext[i], VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME))
@@ -411,26 +407,6 @@ static int create_device(void) {
         gpl_link = tail;
         CHAIN(gpl, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT);
     }
-    // Ray tracing (vk_rt.c): opt in with TOTK_RT=1, probe or check. The extensions and their features are enabled
-    // only when it is set, so a start without TOTK_RT is exactly as before. The feature query below fills the two
-    // structs with what the GPU supports; the same chain then enables it.
-    const char *rt_mode = cfg_get("TOTK_RT");   // (no settings row: the environment or totk.ini only)
-    int rt_want = rt_mode && *rt_mode && strcmp(rt_mode, "0") != 0;
-    if (rt_want) {
-        if (has_ext(ep, ne, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
-            has_ext(ep, ne, VK_KHR_RAY_QUERY_EXTENSION_NAME) &&
-            has_ext(ep, ne, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME)) {
-            ext[n_ext++] = VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME;
-            ext[n_ext++] = VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME;
-            ext[n_ext++] = VK_KHR_RAY_QUERY_EXTENSION_NAME;
-            CHAIN(as, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR);
-            CHAIN(rq, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR);
-            g_vk.has_accel_struct = 1;   // provisional: the feature bits below decide
-        } else {
-            rt_log("rt: %s does not report VK_KHR_acceleration_structure + VK_KHR_ray_query + VK_KHR_deferred_host_operations",
-                   g_vk.props.deviceName);
-        }
-    }
     free(ep);
 
     // The driver fills the chain with what it supports; the same chain then enables all of it (robustBufferAccess
@@ -458,19 +434,6 @@ static int create_device(void) {
     else if (!h->geometryShader) miss = "geometryShader";
     else if (!h->textureCompressionBC) miss = "textureCompressionBC";
     if (miss) { rt_log("vk: required feature missing on %s: %s", g_vk.props.deviceName, miss); free(c); return 0; }
-    if (rt_want) {
-        g_vk.has_accel_struct = c->as.accelerationStructure;
-        g_vk.has_ray_query = c->rq.rayQuery;
-        VkPhysicalDeviceAccelerationStructurePropertiesKHR asp = {
-            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
-        VkPhysicalDeviceProperties2 p2rt = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &asp};
-        vkGetPhysicalDeviceProperties2(g_vk.phys, &p2rt);
-        rt_log("rt: acceleration structures %s, ray query %s; up to %llu geometries, %llu instances, %llu primitives, "
-               "scratch align %u", g_vk.has_accel_struct ? "yes" : "no", g_vk.has_ray_query ? "yes" : "no",
-               (unsigned long long)asp.maxGeometryCount, (unsigned long long)asp.maxInstanceCount,
-               (unsigned long long)asp.maxPrimitiveCount, asp.minAccelerationStructureScratchOffsetAlignment);
-    }
-    cfg_auto_preset(g_vk.phys);   // first-run defaults from the GPU's VRAM (runtime/auto_preset.c)
     if (!c->fault.deviceFault) g_vk.has_device_fault = 0;   // vkGetDeviceFaultInfoEXT needs the feature, not just the extension
     // Vulkan 1.3 requires the feature, and the chain goes to vkCreateDevice as the driver filled it, so it is enabled
     // wherever reported; vk_pipeline.c spirv_demote emits OpDemoteToHelperInvocation only when it is.
@@ -557,7 +520,6 @@ static long g_errors_total;     // outlives the device so the probe can print it
 static void destroy_all(void) {
     gfx_window_release_vk();
     if (g_vk.device) vkDeviceWaitIdle(g_vk.device);
-    if (g_vk.device) vk_rt_shutdown();   // TOTK_RT: the scene's BLASes and the TLAS sets
     if (g_vk.device) vk_fg_release();
     if (g_vk.device) fsr3_release();
     if (g_vk.device) vk_ffx_release();
@@ -587,8 +549,7 @@ int vk_init(void) {
     if (!g_ready) {
         memset(&g_vk, 0, sizeof g_vk);
         if (create_instance() && pick_device() && create_device())
-            g_ready = 1, vk_mem_host_probe(), vk_upload_pools_init(), vk_headroom_start(), vk_dlaa_init(), vk_fg_init(),
-            vk_rt_init();
+            g_ready = 1, vk_mem_host_probe(), vk_upload_pools_init(), vk_headroom_start(), vk_dlaa_init(), vk_fg_init();
         else destroy_all();
     }
     int ok = g_ready;
@@ -628,6 +589,8 @@ void vk_device_fault_report(VkResult r) {
     done = 1;
     vk_crumbs_report();
     vk_pass_marks_report();
+    vk_sync_stall_log();
+    vk_present_fault_log();
     vk_mem_fault_log();
     vk_exec_pool_journal_log();
     VkCtx *c = vk_ctx();

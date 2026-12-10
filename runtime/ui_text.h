@@ -54,7 +54,8 @@ typedef enum {
     UI_MENU_COLOR_PRESET, UI_MENU_COLOR_PRESET_DESC, UI_MENU_COLOR_DEFAULT, UI_MENU_COLOR_VIVID, UI_MENU_COLOR_CLARITY,
     UI_MENU_COLOR_CUSTOM,
     UI_MENU_COLOR_BRIGHTNESS, UI_MENU_COLOR_BRIGHTNESS_DESC, UI_MENU_COLOR_CONTRAST, UI_MENU_COLOR_CONTRAST_DESC,
-    UI_MENU_COLOR_SATURATION, UI_MENU_COLOR_SATURATION_DESC, UI_MENU_COLOR_GAMMA, UI_MENU_COLOR_GAMMA_DESC, UI_MENU_COLOR_TINT, UI_MENU_COLOR_TINT_DESC, UI_MENU_COLOR_FOG, UI_MENU_COLOR_FOG_DESC,
+    UI_MENU_COLOR_SATURATION, UI_MENU_COLOR_SATURATION_DESC, UI_MENU_COLOR_GAMMA, UI_MENU_COLOR_GAMMA_DESC,
+    UI_MENU_COLOR_TINT, UI_MENU_COLOR_TINT_DESC, UI_MENU_COLOR_FOG, UI_MENU_COLOR_FOG_DESC,
     UI_MENU_HDR_GROUP,        // group heading over the HDR rows
     UI_MENU_HDR, UI_MENU_HDR_DESC, UI_MENU_HDR_PEAK, UI_MENU_HDR_PEAK_DESC, UI_MENU_HDR_GAME, UI_MENU_HDR_GAME_DESC,
     UI_MENU_HDR_UI, UI_MENU_HDR_UI_DESC, UI_MENU_HDR_HUE, UI_MENU_HDR_HUE_DESC,
@@ -72,14 +73,15 @@ typedef enum {
     UI_MENU_SCENE_UPSCALER_FSR3, UI_MENU_SCENE_UPSCALER_NO_DLSS_GPU, UI_MENU_SCENE_UPSCALER_NO_DLSS_DLL, UI_MENU_FSR_SHARPNESS,
     UI_MENU_FSR_SHARPNESS_DESC, UI_MENU_SCENE_UPSCALER_FSR4, UI_MENU_SCENE_UPSCALER_NO_FSR4_GPU,
     UI_MENU_SCENE_UPSCALER_NO_FSR4_DLL, UI_MENU_SCENE_UPSCALER_NO_FSR4_OS,
-    UI_MENU_DLSS_FG, UI_MENU_DLSS_FG_DESC, UI_MENU_DLSS_FG_X, UI_MENU_DLSS_FG_X_DESC,
 
     // Game
     UI_MENU_FPS_LIMIT, UI_MENU_FPS_LIMIT_DESC, UI_MENU_FPS_30, UI_MENU_FPS_40, UI_MENU_FPS_45, UI_MENU_FPS_60, UI_MENU_FPS_90,
     UI_MENU_FPS_120, UI_MENU_FPS_144,
     UI_MENU_FPS_DISPLAY, UI_MENU_FPS_DISPLAY_HZ,
     UI_MENU_FRAME_QUEUE, UI_MENU_FRAME_QUEUE_DESC,
-    UI_MENU_FRAME_GEN, UI_MENU_FRAME_GEN_OFF, UI_MENU_FRAME_GEN_FSR3, UI_MENU_FRAME_GEN_DESC,
+    UI_MENU_FRAME_GEN, UI_MENU_FRAME_GEN_OFF, UI_MENU_FRAME_GEN_FSR3, UI_MENU_FRAME_GEN_DLSSG,
+    UI_MENU_FRAME_GEN_MULT, UI_MENU_FRAME_GEN_MULT_DESC, UI_MENU_FRAME_GEN_2X, UI_MENU_FRAME_GEN_3X,
+    UI_MENU_FRAME_GEN_4X, UI_MENU_FRAME_GEN_DESC,
     UI_MENU_REALTIME, UI_MENU_REALTIME_DESC,
     UI_MENU_CLOTH_REALTIME, UI_MENU_CLOTH_REALTIME_DESC,
     UI_MENU_HIGHFPS_FIX, UI_MENU_HIGHFPS_FIX_DESC,
@@ -330,6 +332,9 @@ const char *ui_text(UiTextId id);
 // The same for an explicit catalog language ("en", "ja", "fr", "de", "it", "es", "nl", "pt", "ru", "zh-Hans",
 // "zh-Hant", "ko", "pt-BR"); an empty entry gives the English text.
 const char *ui_text_in(const char *lang, UiTextId id);
+// The catalog language the menu is drawn in (the row menu_text uses): the font builder merges that language's system
+// font first, so its glyphs win on the code points two system fonts share (ui/menu.cpp fonts_up).
+const char *menu_text_lang(void);
 // Calls visit(ctx, text) for every string the row of lang has its own text for (an id that falls back to English is not
 // visited): the font builder covers the glyphs of the text a language shows (ui/menu.cpp).
 void ui_text_visit(const char *lang, void (*visit)(void *ctx, const char *text), void *ctx);

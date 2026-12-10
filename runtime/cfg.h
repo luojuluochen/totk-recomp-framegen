@@ -42,6 +42,14 @@ const char *cfg_device_profile(void);
 int cfg_save(void);
 int cfg_save_to(const char *path);
 
+// A start that does not reach the world (a device lost while loading with settings past the device's memory) leaves
+// those settings for the next start, which then cannot start to lower them. cfg_boot_guard writes a marker into the
+// profile folder; a marker already there comes from a start that did not finish, and safe values replace the risky
+// ones for this start (and in totk.ini, so the game starts next time too). cfg_boot_ok removes the marker when the
+// world clock starts or the game exits cleanly. 1 when the safe values were applied.
+int cfg_boot_guard(const char *profile_dir);
+void cfg_boot_ok(void);
+
 // Reset (the menu's "Reset all settings to defaults"). Removes the active line of each key (names without TOTK_, any
 // case) from totk.ini at the next cfg_save and its value from memory, so the consumer's own default applies again; the
 // commented example lines stay. Keys the environment sets are skipped. Bumps cfg_version. Returns how many it reset.
@@ -65,7 +73,8 @@ const CfgMeta *cfg_meta_at(int i);
 // prefix, like cfg_get; a name without a row is a bug (rt_fatal). A row with an empty default has no fixed value: its
 // consumer reads cfg_get and keeps its own "unset" branch. An empty value counts as unset.
 const char *cfg_value(const char *name);
-// cfg_value parsed. A set value that does not parse (int: whole string; double: strtod) gives the default's number.
+// cfg_value parsed. Invalid or non-finite values, and integers outside int's range, give the default's number.
+// Finite doubles retain their value, including underflow to zero; consumers apply each setting's range.
 // cfg_bool: "0" is false, anything else true.
 int cfg_int(const char *name);
 double cfg_double(const char *name);

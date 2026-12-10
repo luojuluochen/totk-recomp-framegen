@@ -83,8 +83,9 @@ static const char *const text_en[UI_TEXT_COUNT] = {
                                "of that shape. A missing layout is made in the background and used after a restart.",
     [UI_MENU_HUD_WIDTH_FULL] = "Full screen",
     [UI_MENU_RENDER_SCALE] = "3D render scale",
-    [UI_MENU_RENDER_SCALE_DESC] = "Size of the 3D scene relative to the game resolution; the game's FSR scales it to "
-                                  "that size. Above 100 % smooths jagged edges (supersampling) at a high GPU cost.",
+    [UI_MENU_RENDER_SCALE_DESC] = "Size of the 3D scene relative to the game resolution, 25 to 200 %; the game's FSR "
+                                  "scales it to that size. The game's own is 83 %. Lower saves video memory and GPU time; "
+                                  "above 100 % smooths jagged edges (supersampling) at a high cost.",
     [UI_MENU_RENDER_SCALE_GAME] = "Game (83 %)",
     [UI_MENU_DYNAMIC_RES] = "Dynamic resolution",
     [UI_MENU_DYNAMIC_RES_DESC] = "Lets the game lower the 3D scene to 90 or 80 %. It judges by an estimate made for the Switch that ignores your GPU, so wide scenes drop even on a fast PC. Off keeps the render scale.",
@@ -132,10 +133,6 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_COLOR_SATURATION_DESC] = "Colour strength against grey; 100 % leaves it.",
     [UI_MENU_COLOR_GAMMA] = "Gamma",
     [UI_MENU_COLOR_GAMMA_DESC] = "Below 1 brightens dark and middle tones, above 1 darkens them; 1 leaves them.",
-    [UI_MENU_SSSR] = "Reflections",
-    [UI_MENU_SSSR_DESC] = "Screen-space reflections from AMD's FidelityFX SSSR at the scene's composite: wet ground, "
-                          "stone, metal and glass reflect what is on screen. Off leaves the game's own look. Needs "
-                          "ray tracing on (rt = bvh) in totk.ini.",
     [UI_MENU_COLOR_TINT] = "Tint",
     [UI_MENU_COLOR_TINT_DESC] = "Shifts the picture between magenta (below 0) and green (above 0); 0 leaves it.",
     [UI_MENU_COLOR_FOG] = "Haze",
@@ -159,6 +156,10 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_SHADOW_SCALE] = "Shadow resolution",
     [UI_MENU_SHADOW_SCALE_DESC] = "Draws the sun's shadow maps this many times larger on each side than the game's 960x960: "
                                   "sharper shadow edges and leaf shadows. Takes effect at the next start.",
+    [UI_MENU_SSSR] = "Reflections",
+    [UI_MENU_SSSR_DESC] = "Screen-space reflections from AMD's FidelityFX SSSR at the scene's composite: wet ground, "
+                          "stone, metal and glass reflect what is on screen. Off leaves the game's own look; 200 % is "
+                          "the strongest. Runs where the scene upscaler does. Costs GPU time.",
     [UI_MENU_PCSS] = "Soft shadows",
     [UI_MENU_PCSS_DESC] = "Sun shadows sharp where an object meets the ground and softer the further the shadow falls "
                           "(PCSS). 0 keeps the game's filter. Takes effect at the next start.",
@@ -216,10 +217,6 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_SCENE_UPSCALER_NO_DLSS_DLL] = "DLSS: " DLSS_FILE " is missing",
     [UI_MENU_FSR_SHARPNESS] = "FSR sharpness",
     [UI_MENU_FSR_SHARPNESS_DESC] = "Sharpening of the 3D scene after AMD FSR 3.1 or FSR 4; 0 turns it off.",
-    [UI_MENU_DLSS_FG] = "DLSS Frame Generation",
-    [UI_MENU_DLSS_FG_DESC] = "NVIDIA DLSS Frame Generation (DLSS-G): generates an interpolated frame between each rendered frame using optical flow, scene depth and motion vectors. Needs DLAA/DLSS on. Applies at once.",
-    [UI_MENU_DLSS_FG_X] = "Frame generation multiplier",
-    [UI_MENU_DLSS_FG_X_DESC] = "How many frames are shown for each frame the game renders. 2x generates one frame, up to 6x which generates five. Fixed only: there is no automatic multiplier.",
 
     [UI_MENU_FPS_LIMIT] = "Frame rate limit",
     [UI_MENU_FPS_LIMIT_DESC] = "The most frames per second the game draws. Above 60 is experimental and needs Game speed "
@@ -232,9 +229,16 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_FRAME_QUEUE_DESC] = "The game starts a frame while the previous one waits for its turn on screen: far fewer "
                                  "dropped frames at the limit, up to one frame more input delay. Applies at once.",
     [UI_MENU_FRAME_GEN] = "Frame generation", [UI_MENU_FRAME_GEN_OFF] = "Off", [UI_MENU_FRAME_GEN_FSR3] = "AMD FSR 3",
-    [UI_MENU_FRAME_GEN_DESC] = "A generated picture between each two the game draws: twice the pictures on screen, the "
-                               "game at half the frame limit and the controls about half a frame later. For displays "
-                               "of 120 Hz and more. Not with DLSS or HDR. Applies at once.",
+    [UI_MENU_FRAME_GEN_DLSSG] = "NVIDIA DLSS",
+    [UI_MENU_FRAME_GEN_MULT] = "DLSS generated frames",
+    [UI_MENU_FRAME_GEN_MULT_DESC] = "How many pictures DLSS makes between each two the game draws: 2x is one generated "
+                                    "frame, 4x is three. More needs a faster GPU. Applies at once.",
+    [UI_MENU_FRAME_GEN_2X] = "2x", [UI_MENU_FRAME_GEN_3X] = "3x", [UI_MENU_FRAME_GEN_4X] = "4x",
+    [UI_MENU_FRAME_GEN_DESC] = "Generated pictures between the ones the game draws: FSR 3 adds one (twice the pictures "
+                               "on screen), DLSS up to three (4x on RTX 50). The game draws at its share of the frame "
+                               "limit and the controls answer later. For displays of 120 Hz and more. DLSS needs the "
+                               "NVIDIA driver and nvngx_dlssg.dll, applies after a restart and runs beside DLSS or "
+                               "FSR as the scene upscaler. Not with HDR.",
     [UI_MENU_REALTIME] = "Game speed follows the clock",
     [UI_MENU_REALTIME_DESC] = "Steps the game by real time, so a slow frame does not slow the game down.",
     [UI_MENU_CLOTH_REALTIME] = "Cloth on the clock",
@@ -903,10 +907,6 @@ static const char *const text_ru[UI_TEXT_COUNT] = {
     [UI_MENU_SCENE_UPSCALER_NO_DLSS_DLL] = "DLSS: нет " DLSS_FILE,
     [UI_MENU_FSR_SHARPNESS] = "Резкость FSR",
     [UI_MENU_FSR_SHARPNESS_DESC] = "Повышение резкости 3D-сцены после AMD FSR 3.1 или FSR 4; 0 выключает его.",
-    [UI_MENU_DLSS_FG] = "Генерация кадров DLSS",
-    [UI_MENU_DLSS_FG_DESC] = "NVIDIA DLSS Frame Generation (DLSS-G): создаёт промежуточный кадр между каждым отрисованным кадром по глубине и векторам движения. Требует включения DLAA/DLSS. Действует сразу.",
-    [UI_MENU_DLSS_FG_X] = "Множитель генерации кадров",
-    [UI_MENU_DLSS_FG_X_DESC] = "Сколько кадров показывается на каждый кадр игры. 2x генерирует один, 6x — пять. Только фиксированный множитель, без авто.",
 
     [UI_MENU_FPS_LIMIT] = "Ограничение частоты кадров",
     [UI_MENU_FPS_LIMIT_DESC] = "Наибольшее число кадров в секунду. Выше 60 — экспериментальный режим, нужна «Скорость "
@@ -2063,10 +2063,6 @@ static const char *const text_pt_br[UI_TEXT_COUNT] = {
     [UI_MENU_SCENE_UPSCALER_NO_DLSS_DLL] = "DLSS: falta o " DLSS_FILE,
     [UI_MENU_FSR_SHARPNESS] = "Nitidez do FSR",
     [UI_MENU_FSR_SHARPNESS_DESC] = "Aumento de nitidez da cena 3D após o AMD FSR 3.1 ou FSR 4; 0 desliga.",
-    [UI_MENU_DLSS_FG] = "Geração de Quadros DLSS (Frame Gen)",
-    [UI_MENU_DLSS_FG_DESC] = "NVIDIA DLSS Frame Generation (DLSS-G): gera um quadro interpolado por IA entre cada quadro renderizado usando fluxo óptico, profundidade e vetores de movimento. Requer DLAA/DLSS ligado. Vale na hora.",
-    [UI_MENU_DLSS_FG_X] = "Multiplicador da geração",
-    [UI_MENU_DLSS_FG_X_DESC] = "Quantos quadros aparecem para cada quadro que o jogo desenha. 2x gera um. 6x gera cinco, que é o máximo desta versão. Só multiplicador fixo: não existe modo automático.",
     [UI_MENU_TAB_CHEATS] = "Cheats",
     [UI_MENU_CHEATS_NONE] = "Nenhum cheat para esta versão do jogo. Os cheats de um mod são um arquivo de cheats do "
                             "Atmosphere na pasta cheats dele, com o nome da build do jogo: mods\\<mod>\\cheats\\%s. "
@@ -2240,9 +2236,8 @@ static const char *const text_zh_hans[UI_TEXT_COUNT] = {
                                "缺少的布局会在后台制作，重启游戏后生效。",
     [UI_MENU_HUD_WIDTH_FULL] = "整个屏幕",
     [UI_MENU_RENDER_SCALE] = "3D 渲染比例",
-    [UI_MENU_RENDER_SCALE_DESC] = "3D 场景相对于游戏分辨率的尺寸；"
-                                  "游戏的 FSR 会将其缩放到该尺寸。"
-                                  "高于 100% 会平滑锯齿边缘（超采样），但 GPU 开销很高。",
+    [UI_MENU_RENDER_SCALE_DESC] = "3D 场景相对于游戏分辨率的尺寸，25% 到 200%；游戏的 FSR 会将其缩放到该尺寸。"
+                                  "游戏自身是 83%。调低可节省显存和 GPU 时间；高于 100% 会平滑锯齿边缘（超采样），但开销很高。",
     [UI_MENU_RENDER_SCALE_GAME] = "游戏（83%）",
     [UI_MENU_DYNAMIC_RES] = "动态分辨率",
     [UI_MENU_DYNAMIC_RES_DESC] = "让游戏把 3D 场景降到 90 % 或 80 %。它依据为 Switch 制定的估算，不考虑你的显卡，因此即使在高性能 PC 上宽场景也会降低。关闭时保持渲染比例。",
@@ -2284,9 +2279,6 @@ static const char *const text_zh_hans[UI_TEXT_COUNT] = {
     [UI_MENU_COLOR_SATURATION_DESC] = "颜色相对灰色的强度；100% 表示不调整。",
     [UI_MENU_COLOR_GAMMA] = "伽马",
     [UI_MENU_COLOR_GAMMA_DESC] = "小于 1 提亮暗部与中间调，大于 1 压暗；1 表示不调整。",
-    [UI_MENU_SSSR] = "反射",
-    [UI_MENU_SSSR_DESC] = "在场景合成点用 AMD FidelityFX SSSR 做屏幕空间反射：湿地面、石头、金属和琉璃会映出屏幕上已有的景物。"
-                          "关闭即游戏原样。需要 totk.ini 里开启光追（rt = bvh）。",
     [UI_MENU_COLOR_TINT] = "色调微调",
     [UI_MENU_COLOR_TINT_DESC] = "在偏洋红（小于 0）与偏绿（大于 0）之间调整画面；0 表示不调整。",
     [UI_MENU_COLOR_FOG] = "雾感",
@@ -2306,7 +2298,11 @@ static const char *const text_zh_hans[UI_TEXT_COUNT] = {
     [UI_MENU_FRAME_QUEUE] = "帧队列",
     [UI_MENU_FRAME_QUEUE_DESC] = "前一帧等待显示时游戏就开始绘制下一帧：在帧率上限下掉帧大幅减少，输入延迟最多增加一帧。立即生效。",
     [UI_MENU_FRAME_GEN] = "帧生成", [UI_MENU_FRAME_GEN_OFF] = "关", [UI_MENU_FRAME_GEN_FSR3] = "AMD FSR 3",
-    [UI_MENU_FRAME_GEN_DESC] = "在游戏绘制的每两帧之间插入一帧生成画面：屏幕上的帧数翻倍，游戏以帧率上限的一半运行，操作响应约晚半帧。适合 120 Hz 及以上的显示器。不能与 DLSS 或 HDR 同时使用。立即生效。",
+    [UI_MENU_FRAME_GEN_DLSSG] = "NVIDIA DLSS",
+    [UI_MENU_FRAME_GEN_MULT] = "DLSS 生成帧数",
+    [UI_MENU_FRAME_GEN_MULT_DESC] = "DLSS 在游戏绘制的每两帧之间生成几帧：2x 为一帧，4x 为三帧。帧数越多对显卡要求越高。立即生效。",
+    [UI_MENU_FRAME_GEN_2X] = "2x", [UI_MENU_FRAME_GEN_3X] = "3x", [UI_MENU_FRAME_GEN_4X] = "4x",
+    [UI_MENU_FRAME_GEN_DESC] = "在游戏绘制的帧之间插入生成画面：FSR 3 插一帧（屏幕帧数翻倍），DLSS 最多插三帧（RTX 50 上为 4x）。游戏按帧率上限的相应比例绘制，操作响应相应延后。适合 120 Hz 及以上的显示器。DLSS 需要 NVIDIA 驱动和 nvngx_dlssg.dll，重启后生效，并可与 DLSS 或 FSR 场景超分同时使用。HDR 下不可用。",
     [UI_MENU_REALTIME] = "游戏速度跟随时钟",
     [UI_MENU_REALTIME_DESC] = "按真实时间推进游戏，帧率低时游戏速度也不会变慢。",
     [UI_MENU_CLOTH_REALTIME] = "布料跟随时钟",
@@ -2816,6 +2812,9 @@ static const char *const text_zh_hans[UI_TEXT_COUNT] = {
     [UI_MENU_HDR_HUE_DESC] = "火焰、火花等明亮色彩像游戏自身的 SDR 画面一样趋向白色，与它们发出的光一致；0 保持完全饱和。",
     [UI_MENU_SHADOW_SCALE] = "阴影分辨率",
     [UI_MENU_SHADOW_SCALE_DESC] = "将太阳阴影贴图的每条边绘制为游戏 960x960 的若干倍：阴影边缘和树叶阴影更清晰。下次启动时生效。",
+    [UI_MENU_SSSR] = "反射",
+    [UI_MENU_SSSR_DESC] = "在场景合成点用 AMD FidelityFX SSSR 做屏幕空间反射：湿地面、石头、金属和琉璃会映出屏幕上已有的景物。"
+                          "关闭即游戏原样；200% 最强。随场景超分一同启用。会占用 GPU 时间。",
     [UI_MENU_SHADOW_RANGE] = "阴影级联范围",
     [UI_MENU_SHADOW_RANGE_DESC] = "把阴影变柔和的分界（游戏中为 20、40、80 和 160 米）推得更远。阴影贴图会覆盖更大的地面，请同时提高阴影分辨率。下次启动时生效。",
     [UI_MENU_GRASS_RANGE] = "草地范围",
@@ -2865,10 +2864,6 @@ static const char *const text_zh_hans[UI_TEXT_COUNT] = {
     [UI_MENU_SCENE_UPSCALER_NO_DLSS_DLL] = "DLSS：缺少 " DLSS_FILE,
     [UI_MENU_FSR_SHARPNESS] = "FSR 锐度",
     [UI_MENU_FSR_SHARPNESS_DESC] = "AMD FSR 3.1 或 FSR 4 之后 3D 场景的锐化强度；0 为关闭。",
-    [UI_MENU_DLSS_FG] = "DLSS 帧生成 (Frame Generation)",
-    [UI_MENU_DLSS_FG_DESC] = "NVIDIA DLSS 帧生成 (DLSS-G)：利用光流、场景深度和运动矢量在每两帧之间生成一帧插值画面。需要开启 DLAA/DLSS。立即生效。",
-    [UI_MENU_DLSS_FG_X] = "帧生成倍率",
-    [UI_MENU_DLSS_FG_X_DESC] = "每个游戏帧显示多少帧。2x 生成 1 帧，6x 生成 5 帧，这是此版本的上限。只有固定倍率，没有自动模式。",
     [UI_MENU_TAB_CHEATS] = "金手指",
     [UI_MENU_CHEATS_NONE] = "此游戏版本没有金手指。模组的金手指是它的 cheats 文件夹中以游戏构建命名的 Atmosphere "
                             "金手指文件：mods\\<模组>\\cheats\\%s。重启游戏后才会读取。对于修改游戏代码的金手指，"
@@ -3839,6 +3834,33 @@ static const char *const text_de[UI_TEXT_COUNT] = {
     [UI_MENU_MODS_CODE_OVERRIDDEN] = "%u seiner Codepatch-Stellen werden von %s überschrieben, das weiter oben in der "
                                      "Liste steht.",
     [UI_MENU_MODS_OVERRIDES_CODE] = "Er überschreibt %u Codepatch-Stellen von %s, das weiter unten in der Liste steht.",
+    // The loading window (loadwin_win.c)
+    [UI_LW_STAGE_START] = "Wird vorbereitet",
+    [UI_LW_STAGE_GPU] = "Grafik wird gestartet",
+    [UI_LW_STAGE_FILES] = "Spieldateien werden vorbereitet",
+    [UI_LW_STAGE_SHADERS] = "Shader werden geladen",
+    [UI_LW_STAGE_PIPELINES] = "Pipelines werden erstellt",
+    [UI_LW_STAGE_GAME] = "Spiel wird gestartet",
+    [UI_LW_FAILED] = "Das Spiel wurde beendet",
+    [UI_LW_FAILED_HINT] = "Das Protokoll unten nennt den Grund. Kopiere es für einen Fehlerbericht und schließe dann dieses "
+                          "Fenster.",
+    [UI_LW_VERSION] = "v%s · Spiel %s",
+    [UI_LW_COUNT] = "%s von %s",
+    [UI_LW_LEFT_ITEMS] = "noch %s",
+    [UI_LW_LEFT_SEC] = "noch etwa %d s",
+    [UI_LW_LEFT_MIN] = "noch etwa %d min",
+    [UI_LW_LEFT_FEW] = "noch wenige Sekunden",
+    [UI_LW_ALSO] = "Außerdem: %s",
+    [UI_LW_GAME_SEC] = "Das Spiel startet in etwa %d s",
+    [UI_LW_GAME_MIN] = "Das Spiel startet in etwa %d min",
+    [UI_LW_GAME_SOON] = "Das Spiel startet gleich",
+    [UI_LW_ELAPSED] = "Vergangen %d:%02d",
+    [UI_LW_DETAILS] = "Details",
+    [UI_LW_HIDE] = "Details ausblenden",
+    [UI_LW_COPY] = "Protokoll kopieren",
+    [UI_LW_COPIED] = "Kopiert",
+    [UI_LW_CLOSE] = "Schließen und Spiel beenden",
+    [UI_LW_THOUSANDS] = ".",
 };
 
 // French
@@ -4771,6 +4793,33 @@ static const char *const text_fr[UI_TEXT_COUNT] = {
                                      "placé plus haut dans la liste.",
     [UI_MENU_MODS_OVERRIDES_CODE] = "Il remplace %u emplacements de correctifs de code de %s, placé plus bas dans la "
                                     "liste.",
+    // The loading window (loadwin_win.c)
+    [UI_LW_STAGE_START] = "Préparation",
+    [UI_LW_STAGE_GPU] = "Démarrage du rendu graphique",
+    [UI_LW_STAGE_FILES] = "Préparation des fichiers du jeu",
+    [UI_LW_STAGE_SHADERS] = "Chargement des shaders",
+    [UI_LW_STAGE_PIPELINES] = "Création des pipelines",
+    [UI_LW_STAGE_GAME] = "Démarrage du jeu",
+    [UI_LW_FAILED] = "Le jeu s'est arrêté",
+    [UI_LW_FAILED_HINT] = "Le journal ci-dessous en donne la raison. Copiez-le pour un rapport de bug, puis fermez cette "
+                          "fenêtre.",
+    [UI_LW_VERSION] = "v%s · jeu %s",
+    [UI_LW_COUNT] = "%s sur %s",
+    [UI_LW_LEFT_ITEMS] = "encore %s",
+    [UI_LW_LEFT_SEC] = "encore environ %d s",
+    [UI_LW_LEFT_MIN] = "encore environ %d min",
+    [UI_LW_LEFT_FEW] = "encore quelques secondes",
+    [UI_LW_ALSO] = "Aussi : %s",
+    [UI_LW_GAME_SEC] = "Le jeu démarre dans environ %d s",
+    [UI_LW_GAME_MIN] = "Le jeu démarre dans environ %d min",
+    [UI_LW_GAME_SOON] = "Le jeu démarre d'un instant à l'autre",
+    [UI_LW_ELAPSED] = "Écoulé %d:%02d",
+    [UI_LW_DETAILS] = "Détails",
+    [UI_LW_HIDE] = "Masquer les détails",
+    [UI_LW_COPY] = "Copier le journal",
+    [UI_LW_COPIED] = "Copié",
+    [UI_LW_CLOSE] = "Fermer et quitter le jeu",
+    [UI_LW_THOUSANDS] = " ",
 };
 
 // Spanish
@@ -5686,6 +5735,33 @@ static const char *const text_es[UI_TEXT_COUNT] = {
     [UI_MENU_MODS_CODE_OVERRIDDEN] = "%u de sus puntos de parche de código quedan anulados por %s, que está más "
                                      "arriba en la lista.",
     [UI_MENU_MODS_OVERRIDES_CODE] = "Anula %u puntos de parche de código de %s, que está más abajo en la lista.",
+    // The loading window (loadwin_win.c)
+    [UI_LW_STAGE_START] = "Preparando",
+    [UI_LW_STAGE_GPU] = "Iniciando los gráficos",
+    [UI_LW_STAGE_FILES] = "Preparando los archivos del juego",
+    [UI_LW_STAGE_SHADERS] = "Cargando shaders",
+    [UI_LW_STAGE_PIPELINES] = "Creando pipelines",
+    [UI_LW_STAGE_GAME] = "Iniciando el juego",
+    [UI_LW_FAILED] = "El juego se ha detenido",
+    [UI_LW_FAILED_HINT] = "El registro de abajo indica el motivo. Cópialo para un informe de errores y luego cierra esta "
+                          "ventana.",
+    [UI_LW_VERSION] = "v%s · juego %s",
+    [UI_LW_COUNT] = "%s de %s",
+    [UI_LW_LEFT_ITEMS] = "quedan %s",
+    [UI_LW_LEFT_SEC] = "quedan unos %d s",
+    [UI_LW_LEFT_MIN] = "quedan unos %d min",
+    [UI_LW_LEFT_FEW] = "quedan unos segundos",
+    [UI_LW_ALSO] = "Además: %s",
+    [UI_LW_GAME_SEC] = "El juego empieza en unos %d s",
+    [UI_LW_GAME_MIN] = "El juego empieza en unos %d min",
+    [UI_LW_GAME_SOON] = "El juego empieza en cualquier momento",
+    [UI_LW_ELAPSED] = "Transcurrido %d:%02d",
+    [UI_LW_DETAILS] = "Detalles",
+    [UI_LW_HIDE] = "Ocultar detalles",
+    [UI_LW_COPY] = "Copiar registro",
+    [UI_LW_COPIED] = "Copiado",
+    [UI_LW_CLOSE] = "Cerrar y salir del juego",
+    [UI_LW_THOUSANDS] = ".",
 };
 
 // Italian
@@ -6603,6 +6679,33 @@ static const char *const text_it[UI_TEXT_COUNT] = {
     [UI_MENU_MODS_CODE_OVERRIDDEN] = "%u dei suoi punti di patch del codice sono sostituiti da %s, che è più in alto "
                                      "nell'elenco.",
     [UI_MENU_MODS_OVERRIDES_CODE] = "Sostituisce %u punti di patch del codice di %s, che è più in basso nell'elenco.",
+    // The loading window (loadwin_win.c)
+    [UI_LW_STAGE_START] = "Preparazione",
+    [UI_LW_STAGE_GPU] = "Avvio della grafica",
+    [UI_LW_STAGE_FILES] = "Preparazione dei file di gioco",
+    [UI_LW_STAGE_SHADERS] = "Caricamento degli shader",
+    [UI_LW_STAGE_PIPELINES] = "Creazione delle pipeline",
+    [UI_LW_STAGE_GAME] = "Avvio del gioco",
+    [UI_LW_FAILED] = "Il gioco si è fermato",
+    [UI_LW_FAILED_HINT] = "Il registro qui sotto ne indica il motivo. Copialo per una segnalazione di bug, poi chiudi questa "
+                          "finestra.",
+    [UI_LW_VERSION] = "v%s · gioco %s",
+    [UI_LW_COUNT] = "%s di %s",
+    [UI_LW_LEFT_ITEMS] = "ne mancano %s",
+    [UI_LW_LEFT_SEC] = "mancano circa %d s",
+    [UI_LW_LEFT_MIN] = "mancano circa %d min",
+    [UI_LW_LEFT_FEW] = "mancano pochi secondi",
+    [UI_LW_ALSO] = "Inoltre: %s",
+    [UI_LW_GAME_SEC] = "Il gioco parte tra circa %d s",
+    [UI_LW_GAME_MIN] = "Il gioco parte tra circa %d min",
+    [UI_LW_GAME_SOON] = "Il gioco parte a momenti",
+    [UI_LW_ELAPSED] = "Trascorso %d:%02d",
+    [UI_LW_DETAILS] = "Dettagli",
+    [UI_LW_HIDE] = "Nascondi dettagli",
+    [UI_LW_COPY] = "Copia registro",
+    [UI_LW_COPIED] = "Copiato",
+    [UI_LW_CLOSE] = "Chiudi ed esci dal gioco",
+    [UI_LW_THOUSANDS] = ".",
 };
 
 // Dutch
@@ -7503,6 +7606,32 @@ static const char *const text_nl[UI_TEXT_COUNT] = {
     [UI_MENU_MODS_CODE_OVERRIDDEN] = "%u van zijn codepatchplaatsen worden overschreven door %s, dat hoger in de "
                                      "lijst staat.",
     [UI_MENU_MODS_OVERRIDES_CODE] = "Hij overschrijft %u codepatchplaatsen van %s, dat lager in de lijst staat.",
+    // The loading window (loadwin_win.c)
+    [UI_LW_STAGE_START] = "Voorbereiden",
+    [UI_LW_STAGE_GPU] = "Graphics starten",
+    [UI_LW_STAGE_FILES] = "Spelbestanden voorbereiden",
+    [UI_LW_STAGE_SHADERS] = "Shaders laden",
+    [UI_LW_STAGE_PIPELINES] = "Pipelines bouwen",
+    [UI_LW_STAGE_GAME] = "Spel starten",
+    [UI_LW_FAILED] = "Het spel is gestopt",
+    [UI_LW_FAILED_HINT] = "Het logboek hieronder zegt waarom. Kopieer het voor een foutmelding en sluit dan dit venster.",
+    [UI_LW_VERSION] = "v%s · spel %s",
+    [UI_LW_COUNT] = "%s van %s",
+    [UI_LW_LEFT_ITEMS] = "nog %s",
+    [UI_LW_LEFT_SEC] = "nog ongeveer %d s",
+    [UI_LW_LEFT_MIN] = "nog ongeveer %d min",
+    [UI_LW_LEFT_FEW] = "nog een paar seconden",
+    [UI_LW_ALSO] = "Ook: %s",
+    [UI_LW_GAME_SEC] = "Het spel start over ongeveer %d s",
+    [UI_LW_GAME_MIN] = "Het spel start over ongeveer %d min",
+    [UI_LW_GAME_SOON] = "Het spel start zo",
+    [UI_LW_ELAPSED] = "Verstreken %d:%02d",
+    [UI_LW_DETAILS] = "Details",
+    [UI_LW_HIDE] = "Details verbergen",
+    [UI_LW_COPY] = "Logboek kopiëren",
+    [UI_LW_COPIED] = "Gekopieerd",
+    [UI_LW_CLOSE] = "Sluiten en spel afsluiten",
+    [UI_LW_THOUSANDS] = ".",
 };
 
 // Japanese
@@ -8258,6 +8387,32 @@ static const char *const text_ja[UI_TEXT_COUNT] = {
     [UI_MENU_MODS_OVERRIDES_DATA] = "ゲームデータの変更のうち %u バイトが、リストでより下にある %s のものを置き換えます。",
     [UI_MENU_MODS_CODE_OVERRIDDEN] = "コードパッチ箇所のうち %u 個は、リストでより上にある %s のものが優先されます。",
     [UI_MENU_MODS_OVERRIDES_CODE] = "%u 個のコードパッチ箇所で、リストでより下にある %s より優先されます。",
+    // The loading window (loadwin_win.c)
+    [UI_LW_STAGE_START] = "準備中",
+    [UI_LW_STAGE_GPU] = "グラフィックスを起動中",
+    [UI_LW_STAGE_FILES] = "ゲームファイルを準備中",
+    [UI_LW_STAGE_SHADERS] = "シェーダーを読み込み中",
+    [UI_LW_STAGE_PIPELINES] = "パイプラインを作成中",
+    [UI_LW_STAGE_GAME] = "ゲームを起動中",
+    [UI_LW_FAILED] = "ゲームが停止しました",
+    [UI_LW_FAILED_HINT] = "理由は下のログに書かれています。バグ報告用にコピーしてから、このウィンドウを閉じてください。",
+    [UI_LW_VERSION] = "v%s · ゲーム %s",
+    [UI_LW_COUNT] = "%s / %s",
+    [UI_LW_LEFT_ITEMS] = "残り %s",
+    [UI_LW_LEFT_SEC] = "残り約 %d 秒",
+    [UI_LW_LEFT_MIN] = "残り約 %d 分",
+    [UI_LW_LEFT_FEW] = "残り数秒",
+    [UI_LW_ALSO] = "ほかに: %s",
+    [UI_LW_GAME_SEC] = "約 %d 秒でゲームが始まります",
+    [UI_LW_GAME_MIN] = "約 %d 分でゲームが始まります",
+    [UI_LW_GAME_SOON] = "まもなくゲームが始まります",
+    [UI_LW_ELAPSED] = "経過 %d:%02d",
+    [UI_LW_DETAILS] = "詳細",
+    [UI_LW_HIDE] = "詳細を隠す",
+    [UI_LW_COPY] = "ログをコピー",
+    [UI_LW_COPIED] = "コピーしました",
+    [UI_LW_CLOSE] = "閉じてゲームを終了",
+    [UI_LW_THOUSANDS] = ",",
 };
 
 // Korean
@@ -9014,6 +9169,32 @@ static const char *const text_ko[UI_TEXT_COUNT] = {
     [UI_MENU_MODS_OVERRIDES_DATA] = "게임 데이터 변경 %u바이트가 목록에서 더 아래에 있는 %s의 변경을 대체합니다.",
     [UI_MENU_MODS_CODE_OVERRIDDEN] = "코드 패치 위치 %u곳은 목록에서 더 위에 있는 %s의 패치가 우선합니다.",
     [UI_MENU_MODS_OVERRIDES_CODE] = "코드 패치 위치 %u곳에서 목록에서 더 아래에 있는 %s의 패치보다 우선합니다.",
+    // The loading window (loadwin_win.c)
+    [UI_LW_STAGE_START] = "준비 중",
+    [UI_LW_STAGE_GPU] = "그래픽 시작 중",
+    [UI_LW_STAGE_FILES] = "게임 파일 준비 중",
+    [UI_LW_STAGE_SHADERS] = "셰이더 불러오는 중",
+    [UI_LW_STAGE_PIPELINES] = "파이프라인 만드는 중",
+    [UI_LW_STAGE_GAME] = "게임 시작 중",
+    [UI_LW_FAILED] = "게임이 멈췄습니다",
+    [UI_LW_FAILED_HINT] = "아래 로그에 이유가 나와 있습니다. 버그 보고용으로 복사한 뒤 이 창을 닫으세요.",
+    [UI_LW_VERSION] = "v%s · 게임 %s",
+    [UI_LW_COUNT] = "%s / %s",
+    [UI_LW_LEFT_ITEMS] = "%s 남음",
+    [UI_LW_LEFT_SEC] = "약 %d초 남음",
+    [UI_LW_LEFT_MIN] = "약 %d분 남음",
+    [UI_LW_LEFT_FEW] = "몇 초 남음",
+    [UI_LW_ALSO] = "그 밖에: %s",
+    [UI_LW_GAME_SEC] = "약 %d초 후 게임이 시작됩니다",
+    [UI_LW_GAME_MIN] = "약 %d분 후 게임이 시작됩니다",
+    [UI_LW_GAME_SOON] = "곧 게임이 시작됩니다",
+    [UI_LW_ELAPSED] = "경과 %d:%02d",
+    [UI_LW_DETAILS] = "자세히",
+    [UI_LW_HIDE] = "자세히 숨기기",
+    [UI_LW_COPY] = "로그 복사",
+    [UI_LW_COPIED] = "복사됨",
+    [UI_LW_CLOSE] = "닫고 게임 종료",
+    [UI_LW_THOUSANDS] = ",",
 };
 
 // Vietnamese: the software keyboard and the whole menu, so the menu and the overlay read Vietnamese when the menu
@@ -9646,6 +9827,32 @@ static const char *const text_vi[UI_TEXT_COUNT] = {
     [UI_MENU_MODS_OVERRIDES_DATA] = "%u byte thay đổi dữ liệu game của nó thay của %s, mod thấp hơn trong danh sách.",
     [UI_MENU_MODS_CODE_OVERRIDDEN] = "%u vị trí vá mã của nó bị %s ghi đè, mod cao hơn trong danh sách.",
     [UI_MENU_MODS_OVERRIDES_CODE] = "Nó ghi đè %u vị trí vá mã của %s, mod thấp hơn trong danh sách.",
+    // The loading window (loadwin_win.c)
+    [UI_LW_STAGE_START] = "Đang chuẩn bị",
+    [UI_LW_STAGE_GPU] = "Đang khởi động đồ họa",
+    [UI_LW_STAGE_FILES] = "Đang chuẩn bị tệp game",
+    [UI_LW_STAGE_SHADERS] = "Đang tải shader",
+    [UI_LW_STAGE_PIPELINES] = "Đang tạo pipeline",
+    [UI_LW_STAGE_GAME] = "Đang khởi động game",
+    [UI_LW_FAILED] = "Game đã dừng",
+    [UI_LW_FAILED_HINT] = "Nhật ký bên dưới cho biết lý do. Hãy sao chép nó để báo lỗi, rồi đóng cửa sổ này.",
+    [UI_LW_VERSION] = "v%s · game %s",
+    [UI_LW_COUNT] = "%s / %s",
+    [UI_LW_LEFT_ITEMS] = "còn %s",
+    [UI_LW_LEFT_SEC] = "còn khoảng %d giây",
+    [UI_LW_LEFT_MIN] = "còn khoảng %d phút",
+    [UI_LW_LEFT_FEW] = "còn vài giây",
+    [UI_LW_ALSO] = "Ngoài ra: %s",
+    [UI_LW_GAME_SEC] = "Game bắt đầu sau khoảng %d giây",
+    [UI_LW_GAME_MIN] = "Game bắt đầu sau khoảng %d phút",
+    [UI_LW_GAME_SOON] = "Game sắp bắt đầu",
+    [UI_LW_ELAPSED] = "Đã trôi qua %d:%02d",
+    [UI_LW_DETAILS] = "Chi tiết",
+    [UI_LW_HIDE] = "Ẩn chi tiết",
+    [UI_LW_COPY] = "Sao chép nhật ký",
+    [UI_LW_COPIED] = "Đã sao chép",
+    [UI_LW_CLOSE] = "Đóng và thoát game",
+    [UI_LW_THOUSANDS] = ".",
 };
 
 #define SWKBD_ONLY(name, ...) static const char *const name[UI_TEXT_COUNT] = {SWKBD(__VA_ARGS__)}
@@ -9732,7 +9939,7 @@ static const char *resolve_menu_lang(void) {
     return "en";
 }
 
-const char *menu_text(UiTextId id) {
+const char *menu_text_lang(void) {
     static _Atomic(const char *) lang = "en";
     static _Atomic unsigned seen = ~0u;
     unsigned v = cfg_version();
@@ -9740,5 +9947,7 @@ const char *menu_text(UiTextId id) {
         atomic_store_explicit(&lang, resolve_menu_lang(), memory_order_relaxed);
         atomic_store_explicit(&seen, v, memory_order_relaxed);
     }
-    return ui_text_in(atomic_load_explicit(&lang, memory_order_relaxed), id);
+    return atomic_load_explicit(&lang, memory_order_relaxed);
 }
+
+const char *menu_text(UiTextId id) { return ui_text_in(menu_text_lang(), id); }

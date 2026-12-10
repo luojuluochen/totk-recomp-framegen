@@ -26,16 +26,15 @@
 #include "platform/platform.h"
 #include "vk.h"
 #include "vk_dlaa.h"
+#include "vk_fg.h"
 #include "input.h"
 #include "nvn_api.h"
 #include "vk_exec.h"
 #include "vk_ffx.h"
-#include "vk_fg.h"
 #include "vk_fsr3.h"
 #include "vk_sssr.h"
 #include "vk_rec.h"
 #include "dlaa_mv_spv.h"
-#include "fg_sky_spv.h"
 
 typedef int NgxResult;   // NVSDK_NGX_Result: 1 success, 0xBAD00000 | n failures
 #define NGX_OK(r) (((unsigned)(r) & 0xFFF00000u) != 0xBAD00000u)
@@ -63,35 +62,43 @@ typedef struct {   // NVSDK_NGX_Resource_VK
 typedef NgxResult (*PFN_Init)(unsigned long long app, const wchar_t *path, VkInstance, VkPhysicalDevice, VkDevice,
                               PFN_vkGetInstanceProcAddr, PFN_vkGetDeviceProcAddr, int version, const void *info);
 typedef NgxResult (*PFN_ReqExt)(unsigned *ni, const char ***ie, unsigned *nd, const char ***de);
+typedef struct {   // NVSDK_NGX_FeatureCommonInfo
+    struct { const wchar_t *const *path; unsigned length; } paths;
+    void *internal;
+    struct { void *callback; int min_level; _Bool disable_other_sinks; } logging;
+} NgxCommonInfo;
+typedef struct {   // NVSDK_NGX_FeatureDiscoveryInfo
+    int sdk_version;
+    int feature;
+    struct {
+        int type;   // 0 application id, 1 project id
+        union {
+            unsigned long long app_id;
+            struct { const char *id; int engine; const char *engine_version; } project;
+        } v;
+    } identifier;
+    const wchar_t *data_path;
+    const NgxCommonInfo *common;
+} NgxDiscoveryInfo;
+typedef NgxResult (*PFN_FeatDevExt)(VkInstance, VkPhysicalDevice, const NgxDiscoveryInfo *, uint32_t *,
+                                    VkExtensionProperties **);
 typedef NgxResult (*PFN_Params)(NgxParam **);
 typedef NgxResult (*PFN_DestroyParams)(NgxParam *);
 typedef NgxResult (*PFN_Create)(VkCommandBuffer, int feature, NgxParam *, NgxHandle **);
-typedef NgxResult (*PFN_Create1)(VkDevice, VkCommandBuffer, int feature, NgxParam *, NgxHandle **);
 typedef NgxResult (*PFN_Evaluate)(VkCommandBuffer, const NgxHandle *, const NgxParam *, void *callback);
 typedef NgxResult (*PFN_Release)(NgxHandle *);
-typedef struct {
-    unsigned int SdkVersion;
-    int FeatureID;
-    struct { int Type; union { struct { const char *ProjectId; int EngineType; const char *EngineVersion; } ProjectDesc; } v; } Identifier;
-    const wchar_t *ApplicationDataPath;
-    const void *FeatureInfo;
-} NgxFeatureDiscoveryInfo;
-typedef NgxResult (*PFN_GetFeatInstExt)(const NgxFeatureDiscoveryInfo *, uint32_t *, VkExtensionProperties **);
-typedef NgxResult (*PFN_GetFeatDevExt)(VkInstance, VkPhysicalDevice, const NgxFeatureDiscoveryInfo *, uint32_t *, VkExtensionProperties **);
 
 static struct {
     void *core;   // the NGX core library (an HMODULE on Windows)
     PFN_Init init;
     PFN_ReqExt req_ext;
-    PFN_GetFeatInstExt feat_inst_ext;
-    PFN_GetFeatDevExt feat_dev_ext;
+    PFN_FeatDevExt feat_dev_ext;
     PFN_Params caps, alloc_params;
     PFN_DestroyParams destroy_params;
     PFN_Create create;
-    PFN_Create1 create1;
     PFN_Evaluate evaluate;
     PFN_Release release;
-    int tried, loaded, available, fg_available;
+    int tried, loaded, available;
     int wanted;   // -1 not read yet
 } N = {.wanted = -1};
 
@@ -110,8 +117,6 @@ enum { S_P = 0, S_D12, S_D11, S_I, S_U32, S_D, S_F, S_U64, G_P, G_D12, G_D11, G_
 #else
 enum { S_U64 = 0, S_F, S_D, S_U32, S_I, S_D11, S_D12, S_P, G_U64, G_F, G_D, G_U32, G_I, G_D11, G_D12, G_P };
 #endif
-int vk_nr_convert(VkCommandBuffer cb, VkImageView src, uint32_t w, uint32_t h, VkImage *img, VkImageView *view);
-
 static void p_seti(NgxParam *p, const char *n, int v) { ((SetI)p->vt->slot[S_I])(p, n, v); }
 static void p_setu(NgxParam *p, const char *n, unsigned v) { ((SetU)p->vt->slot[S_U32])(p, n, v); }
 static void p_setf(NgxParam *p, const char *n, float v) { ((SetF)p->vt->slot[S_F])(p, n, v); }
@@ -167,8 +172,30 @@ int vk_upscaler_on(void) {
 // 4's device extensions are chosen at device creation as well (vk_ffx_device_exts).
 int vk_dlaa_wanted(void) {
     static int wanted = -1;
-    if (wanted < 0) wanted = vk_upscaler_engine() == UPSCALER_DLSS || cfg_bool("TOTK_DLSS_FG");
+    if (wanted < 0) wanted = vk_upscaler_engine() == UPSCALER_DLSS;
     return wanted;
+}
+
+// NGX is brought up when DLSS is the scene upscaler or DLSS generates frames (frame_gen = dlssg). Both need the device
+// extensions at creation, so one or the other has to be picked at start; neither can be switched on in the menu
+// (frame_gen = dlssg applies after a restart, as scene_upscaler does).
+static int ngx_wanted(void) { return vk_dlaa_wanted() || vk_fg_engine() == VK_FG_DLSSG; }
+
+// The frame generation model library the NGX core loads from the executable's folder (Windows only: the port's DLSS
+// frame generation path is NGX's Vulkan feature there; elsewhere nothing is downloaded and it stays off).
+static const char *dlssg_model = "nvngx_dlssg.dll";
+
+static int dlssg_model_here(void) {
+#ifdef _WIN32
+    char path[PLAT_PATH_MAX];
+    int len = plat_exe_path(path, sizeof path - 32);
+    char *cut = len ? plat_last_sep(path) : NULL;
+    if (!cut) return 0;
+    snprintf(cut + 1, sizeof path - (size_t)(cut + 1 - path), "%s", dlssg_model);
+    return plat_file_exists(path);
+#else
+    return 0;
+#endif
 }
 
 static int core_load(void) {
@@ -189,13 +216,11 @@ static int core_load(void) {
 #define FN(f, name) N.f = plat_lib_sym(N.core, name)
     FN(init, "NVSDK_NGX_VULKAN_Init_Ext2");
     FN(req_ext, "NVSDK_NGX_VULKAN_RequiredExtensions");
-    FN(feat_inst_ext, "NVSDK_NGX_VULKAN_GetFeatureInstanceExtensionRequirements");
     FN(feat_dev_ext, "NVSDK_NGX_VULKAN_GetFeatureDeviceExtensionRequirements");
     FN(caps, "NVSDK_NGX_VULKAN_GetCapabilityParameters");
     FN(alloc_params, "NVSDK_NGX_VULKAN_AllocateParameters");
     FN(destroy_params, "NVSDK_NGX_VULKAN_DestroyParameters");
     FN(create, "NVSDK_NGX_VULKAN_CreateFeature");
-    FN(create1, "NVSDK_NGX_VULKAN_CreateFeature1");
     FN(evaluate, "NVSDK_NGX_VULKAN_EvaluateFeature");
     FN(release, "NVSDK_NGX_VULKAN_ReleaseFeature");
 #undef FN
@@ -217,24 +242,25 @@ static int listed(const char *const *list, uint32_t n, const char *s) {
 void vk_dlaa_instance_exts(const char **ext, uint32_t *n, uint32_t max) {
     unsigned ni = 0, nd = 0;
     const char **ie = NULL, **de = NULL;
-    if (!vk_dlaa_wanted() || !core_load() || !NGX_OK(N.req_ext(&ni, &ie, &nd, &de))) return;
-    for (unsigned i = 0; i < ni; i++) {
+    if (!ngx_wanted() || !core_load() || !NGX_OK(N.req_ext(&ni, &ie, &nd, &de))) return;
+    for (unsigned i = 0; i < ni; i++)
         if (!listed(ext, *n, ie[i]) && *n < max) ext[(*n)++] = ie[i];
+}
+
+static int have_ext(const VkExtensionProperties *have, uint32_t nhave, const char *name) {
+    for (uint32_t k = 0; k < nhave; k++)
+        if (!strcmp(have[k].extensionName, name)) return 1;
+    return 0;
+}
+
+// Adds one extension the device offers (and the list does not have yet).
+static void add_ext(const VkExtensionProperties *have, uint32_t nhave, const char *name, const char **ext, uint32_t *n,
+                    uint32_t max) {
+    if (!have_ext(have, nhave, name)) {
+        rt_log("dlssg: the device lacks %s, which frame generation asks for", name);
+        return;
     }
-    if (N.feat_inst_ext) {
-        wchar_t wdir[PLAT_PATH_MAX];
-        if (plat_exe_dir_wide(wdir, PLAT_PATH_MAX)) {
-            NgxFeatureDiscoveryInfo di = {.SdkVersion = NGX_VERSION_API, .FeatureID = NGX_FEATURE_FRAMEGENERATION,
-                                          .ApplicationDataPath = wdir};
-            uint32_t fni = 0;
-            VkExtensionProperties *fie = NULL;
-            if (NGX_OK(N.feat_inst_ext(&di, &fni, &fie)) && fie) {
-                for (uint32_t i = 0; i < fni; i++) {
-                    if (!listed(ext, *n, fie[i].extensionName) && *n < max) ext[(*n)++] = fie[i].extensionName;
-                }
-            }
-        }
-    }
+    if (!listed(ext, *n, name) && *n < max) ext[(*n)++] = name;
 }
 
 void vk_dlaa_device_exts(VkInstance inst, VkPhysicalDevice phys, const VkExtensionProperties *have, uint32_t nhave,
@@ -242,34 +268,34 @@ void vk_dlaa_device_exts(VkInstance inst, VkPhysicalDevice phys, const VkExtensi
     unsigned ni = 0, nd = 0;
     const char **ie = NULL, **de = NULL;
     vk_ffx_device_exts(have, nhave, ext, n, max);   // FSR 4's, when it is the engine
-    if (!vk_dlaa_wanted() || !core_load() || !NGX_OK(N.req_ext(&ni, &ie, &nd, &de))) return;
+    if (!ngx_wanted() || !core_load() || !NGX_OK(N.req_ext(&ni, &ie, &nd, &de))) return;
     for (unsigned i = 0; i < nd; i++) {
-        int ok = 0;
-        for (uint32_t k = 0; k < nhave && !ok; k++) ok = !strcmp(have[k].extensionName, de[i]);
-        if (!ok) rt_log("dlaa: the device lacks %s, which NGX asks for", de[i]);
+        if (!have_ext(have, nhave, de[i])) rt_log("dlaa: the device lacks %s, which NGX asks for", de[i]);
         else if (!listed(ext, *n, de[i]) && *n < max) ext[(*n)++] = de[i];
     }
-    if (N.feat_dev_ext && inst && phys) {
+    // Frame generation asks for its own extensions (the driver's core adds what the general list lacks; on the 617
+    // driver the query is refused, and bufferDeviceAddress, which Vulkan 1.2 makes core, is what 310.x needs).
+    if (vk_fg_engine() == VK_FG_DLSSG) {
         wchar_t wdir[PLAT_PATH_MAX];
-        if (plat_exe_dir_wide(wdir, PLAT_PATH_MAX)) {
-            NgxFeatureDiscoveryInfo di = {.SdkVersion = NGX_VERSION_API, .FeatureID = NGX_FEATURE_FRAMEGENERATION,
-                                          .ApplicationDataPath = wdir};
-            uint32_t fnd = 0;
-            VkExtensionProperties *fde = NULL;
-            if (NGX_OK(N.feat_dev_ext(inst, phys, &di, &fnd, &fde)) && fde) {
-                for (uint32_t i = 0; i < fnd; i++) {
-                    int ok = 0;
-                    for (uint32_t k = 0; k < nhave && !ok; k++) ok = !strcmp(have[k].extensionName, fde[i].extensionName);
-                    if (ok && !listed(ext, *n, fde[i].extensionName) && *n < max) ext[(*n)++] = fde[i].extensionName;
-                }
+        int queried = 0;
+        if (N.feat_dev_ext && inst && phys && plat_exe_dir_wide(wdir, PLAT_PATH_MAX)) {
+            const wchar_t *paths[1] = {wdir};
+            NgxCommonInfo common;
+            memset(&common, 0, sizeof common);
+            common.paths.path = paths, common.paths.length = 1;
+            NgxDiscoveryInfo di;
+            memset(&di, 0, sizeof di);
+            di.sdk_version = NGX_VERSION_API, di.feature = NGX_FEATURE_FRAMEGENERATION;
+            di.identifier.type = 0, di.identifier.v.app_id = 231313132ull;
+            di.data_path = wdir, di.common = &common;
+            uint32_t nf = 0;
+            VkExtensionProperties *ep = NULL;
+            if (NGX_OK(N.feat_dev_ext(inst, phys, &di, &nf, &ep)) && ep) {
+                queried = 1;
+                for (uint32_t i = 0; i < nf; i++) add_ext(have, nhave, ep[i].extensionName, ext, n, max);
             }
         }
-    }
-    static const char *const fg_extra[] = {"VK_NV_optical_flow", "VK_KHR_format_feature_flags2"};
-    for (size_t i = 0; i < sizeof fg_extra / sizeof fg_extra[0]; i++) {
-        int ok = 0;
-        for (uint32_t k = 0; k < nhave && !ok; k++) ok = !strcmp(have[k].extensionName, fg_extra[i]);
-        if (ok && !listed(ext, *n, fg_extra[i]) && *n < max) ext[(*n)++] = fg_extra[i];
+        if (!queried) add_ext(have, nhave, VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME, ext, n, max);
     }
 }
 
@@ -296,39 +322,21 @@ static int vtable_ok(void) {
 // offered it for the device (vk_ffx_available). Latched in vk_dlaa_init, before the first frame: with no upscaler, or
 // one that did not come up, it stays 0.
 static int objmv;
-
-typedef void (*PFN_NgxLogCallback)(const char *message, int loggingLevel, int sourceComponent);
-typedef struct {
-    struct { const wchar_t *const *Path; unsigned int Length; } PathListInfo;
-    void *InternalData;
-    struct {
-        PFN_NgxLogCallback LoggingCallback;
-        int MinimumLoggingLevel;
-        _Bool DisableOtherLoggingSinks;
-    } LoggingInfo;
-} NgxFeatureCommonInfo;
-
-// DLSS 5 Neural Rendering (runtime/dlss_nr.c): the probe reads NGX capability parameters through the same vtable.
-extern int (*dlss_nr_probe_caps)(const char *name, int *value);
-extern void dlss_nr_report(const wchar_t *exe_dir);
-static NgxParam *g_nr_caps;
-static int nr_probe_caps(const char *n, int *v) { return g_nr_caps ? NGX_OK(p_geti(g_nr_caps, n, v)) : 0; }
+// DLSS frame generation's half (NGX's own feature, below): available and the frames it can make for each drawn one.
+static int dlssg_ok;
+static int dlssg_max = 2;
 
 void vk_dlaa_init(void) {
-    static int s_inited;
-    if (s_inited) return;
     objmv = vk_upscaler_engine() == UPSCALER_FSR3;
     if (vk_upscaler_engine() == UPSCALER_FSR4) {
         vk_ffx_init();
         objmv = vk_ffx_available();
-        return;
     }
-    if (!vk_dlaa_wanted() || !core_load()) return;
-    s_inited = 1;
-    // The executable's folder, where NGX looks for the DLSS model library and writes its logs.
+    if (!ngx_wanted() || !core_load()) return;
+    // The executable's folder, where NGX looks for the DLSS and DLSS-G model libraries and writes its logs.
     wchar_t wdir[PLAT_PATH_MAX];
     if (!plat_exe_dir_wide(wdir, PLAT_PATH_MAX)) {
-        rt_log("dlaa: cannot name the executable's folder for NGX: DLAA off");
+        rt_log("dlaa: cannot name the executable's folder for NGX: DLSS and frame generation off");
         return;
     }
     // 231313132: the application id NVIDIA's DLSS samples use for builds without an NVIDIA-issued id
@@ -336,38 +344,41 @@ void vk_dlaa_init(void) {
     NgxResult r = N.init(231313132ull, wdir, c->instance, c->phys, c->device, vkGetInstanceProcAddr,
                          vkGetDeviceProcAddr, NGX_VERSION_API, NULL);
     if (!NGX_OK(r)) {
-        rt_log("dlaa: NGX init failed (%08x): DLAA off", (unsigned)r);
+        rt_log("dlaa: NGX init failed (%08x): DLSS and frame generation off", (unsigned)r);
         return;
     }
     if (!vtable_ok()) return;
     NgxParam *caps = NULL;
-    int ss_avail = -1, ss_driver = -1, ss_init_res = -1;
-    int ss_maj = -1, ss_min = -1, ss_bld = -1, ss_sub = -1;
-    int fg_avail = -1, fg_driver = -1, fg_init_res = -1;
+    int avail = 0, driver = 0, fg = 0, fg_driver = 0;
+    unsigned mfc = 0;
     if (NGX_OK(N.caps(&caps)) && caps) {
-        p_geti(caps, "SuperSampling.Available", &ss_avail);
-        p_geti(caps, "SuperSampling.NeedsUpdatedDriver", &ss_driver);
-        p_geti(caps, "SuperSampling.FeatureInitResult", &ss_init_res);
-        p_geti(caps, "SuperSampling.MinDriverVersionMajor", &ss_maj);
-        p_geti(caps, "SuperSampling.MinDriverVersionMinor", &ss_min);
-        p_geti(caps, "SuperSampling.MinDriverVersionBuild", &ss_bld);
-        p_geti(caps, "SuperSampling.MinDriverVersionSubBuild", &ss_sub);
-        p_geti(caps, "FrameGeneration.Available", &fg_avail);
+        p_geti(caps, "SuperSampling.Available", &avail);
+        p_geti(caps, "SuperSampling.NeedsUpdatedDriver", &driver);
+        p_geti(caps, "FrameGeneration.Available", &fg);
         p_geti(caps, "FrameGeneration.NeedsUpdatedDriver", &fg_driver);
-        p_geti(caps, "FrameGeneration.FeatureInitResult", &fg_init_res);
-        g_nr_caps = caps;
-        dlss_nr_probe_caps = nr_probe_caps;
+        p_getu(caps, "DLSSG.MultiFrameCountMax", &mfc);   // frames generated for each drawn one
     }
-    dlss_nr_report(wdir);
-    N.available = ss_avail == 1;
-    N.fg_available = fg_avail == 1 || ss_avail == 1;
+    N.available = avail != 0;
     objmv = N.available;   // vk_dlaa_available: wanted, and DLSS came up
-    rt_log("dlaa: NGX up; DLSS %s%s; DLSS-G %s", N.available ? "available" : "NOT available (is " DLSS_MODEL " next to the executable?)",
-           ss_driver == 1 ? "; the driver needs an update" : "", N.fg_available ? "available" : "NOT available");
+    // The capability says available when the driver offers it; the model library next to the executable is what NGX
+    // actually loads at the first evaluation, so its absence keeps frame generation off (and logged).
+    int model = dlssg_model_here();
+    dlssg_ok = fg != 0 && model;
+    dlssg_max = mfc ? (int)(mfc + 1) : 2;
+    if (dlssg_max > 4) dlssg_max = 4;
+    if (dlssg_max < 2) dlssg_max = 2;
+    if (avail || fg) {
+        const char *why = !model ? " (nvngx_dlssg.dll is not next to the executable)"
+                        : !fg ? " (the GPU or driver does not offer it)" : "";
+        rt_log("dlaa: NGX up; DLSS %s%s; DLSS frame generation %s%s%s%s",
+               avail ? "available" : "NOT available (is " DLSS_MODEL " next to the executable?)",
+               driver ? " (the driver needs an update)" : "", dlssg_ok ? "available" : "NOT available", why,
+               dlssg_ok && dlssg_max > 2 ? " (multi frame)" : "",
+               fg_driver ? " (the driver needs an update)" : "");
+    }
 }
 
 int vk_dlaa_available(void) { return vk_dlaa_wanted() && N.available; }
-int vk_dlssg_available(void) { return vk_dlaa_wanted() && N.fg_available; }
 
 // ---------------------------------------------------------------- where DLAA runs in TotK's frame
 // Measured (TOTK_DUMP, frame 2100 at Lookout Landing, 2560x1440 scene): the G-buffer passes draw into five targets with
@@ -422,7 +433,6 @@ static struct {
     int fx_seen, fx_open, fx_bad;   // this frame: the point found / the scene not ended since / drawn on after it
     int fx_comp;                 // this frame: a full-size pass into the light target without depth after the lighting
     uint32_t fx_steady;          // DLSS frames in a row with the point found and nothing of the scene after it
-    int fg_late;   // this frame's FG-only capture of a light target that came after the scene was ended   // this frame's FG-only capture of a light target that came after the scene was ended
     // jitter (vk_dlaa_viewport)
     VkImage jdepth;              // the scene depth of the last frame DLAA ran on: passes drawing with it are jittered
     float jx, jy;                // the offset the next scene draws take, render pixels (window x right, y down)
@@ -454,27 +464,27 @@ static struct {
     int ids_ok;
     unsigned cfg_seen;           // cfg_version when preset was read
     uint64_t last_eval_ns;       // plat_now_ns of the previous evaluation (FrameTimeDeltaInMsec)
-    // frame generation with DLSS off (vk_fg.cpp): the scene is followed for it alone ("frame generation" below)
+    // frame generation (vk_fg.cpp): without an upscaler the scene is followed for it alone ("frame generation" below)
     int fg;                      // frame generation follows the scene this frame (vk_fg_wanted), read at each present
     int bloom;                   // this frame: the bloom chain began after the scene ended
     int hud, hud_wait, fin, gen; // this frame: the picture before the HUD was taken / hud_t is the scaling pass's
                                  // target and its scaling draw came / the copy into the window texture came / the
                                  // generation ran (vk_dlaa_sub_end)
     VkExecTarget hud_t, win;     // the output-sized target the scene is scaled into; the window texture
+    VkExecTarget fg_pic;         // the float picture the HUD-less copy was taken from
+    VkExecTarget lit;            // color as vk_dlaa_plan armed it, for a chunked replay's scan (vk_dlaa_hud_plan): the
+                                 // chunks' records give color its image of their own op while the scan goes on (target_now)
+    int fin_scan;                // this frame: a scan found the copy into the window texture, win is as it resolved it
+    int fg_hdr;                  // the swapchain was HDR10 then: the float picture is interpolated, not the window texture
     float cam_dr[2];             // the viewport depth range of the draw cam_addr was noted at
-    int fg_mv_ok;                // the frame's motion is in the motion image (fg_motion)
+    int fg_mv_ok;                // the SDK prepared from the frame's motion image (fg_motion, fg_prepare)
     int fsr;                     // the AMD FSR engine (UPSCALER_FSR3 or UPSCALER_FSR4, picked at start), 0: DLSS
-    // DLSS Frame Generation (DLSS-G) per-frame scene state recorded during evaluate()
-    int fg_scene_ok;
-    VkImage fg_depth, fg_mv;
-    VkImageView fg_depth_view, fg_mv_view;
-    VkFormat fg_depth_fmt;
-    uint32_t fg_w, fg_h;
-    float fg_jx, fg_jy;
-    int fg_reset;
-    float fg_cam_raw[64];
-    int fg_cam_ok;
-    uint64_t fgc_cam_ok, fgc_cam_miss, fgc_scene_ok;   // frames counted (diagnostic)
+    // The scene depth as it is before the first pass into the lit scene (depth_snapshot, "motion depth")
+    VkImage zc;
+    VmaAllocation zc_mem;
+    VkImageView zc_view;
+    uint32_t zc_w, zc_h;
+    VkImage zc_src;              // the scene depth it was copied from this frame, VK_NULL_HANDLE: none this frame
 } D = {.mv_ok = -1, .cfg_seen = ~0u};
 #define DLSS_SIZES (sizeof D.sizes / sizeof D.sizes[0])
 
@@ -484,7 +494,7 @@ VkImageView vk_dlaa_swap_view;
 // DLSS needs NGX and its model, FSR 4 AMD's libraries with FSR 4 for the GPU, FSR 3.1 runs on any GPU the back end
 // runs on: on already says the engine is there (vk_dlaa_frame).
 static int dl_active(void) { return !D.failed && D.on; }
-// The scene is followed (its G-buffer, light target, end and camera): for DLSS, or with DLSS off for frame generation.
+// The scene is followed (its G-buffer, light target, end and camera): for the upscaler, for frame generation, or both.
 static int track(void) { return dl_active() || D.fg; }
 int vk_dlaa_fg_on;               // D.fg for vk_exec_draw.c's per-draw test (vk_dlaa_hud)
 
@@ -527,8 +537,8 @@ int vk_fg_objects_on(void) { return D.fg && fg_objects(); }
 // The per-object motion's gates (vk_mvprev.c's tables, vk_usnap.c's host copy, vk_exec_draw.c's motion draws and
 // lock): the upscaler that reads the motion image (objmv: DLSS once NGX came up, FSR 3.1 picked at start, or FSR 4
 // once it came up), or frame
-// generation following the scene with its objects. Frame generation is off with either upscaler, so the second term is
-// 0 whenever one runs.
+// generation following the scene with its objects. Beside an upscaler frame generation reads the upscaler's motion
+// image, objects included whatever TOTK_FG_OBJECTS says.
 int vk_objmv_wanted(void) { return objmv || vk_fg_objects_on(); }
 
 static void dl_fail(const char *what, NgxResult r) {
@@ -551,35 +561,27 @@ static int image2d(uint32_t w, uint32_t h, VkFormat f, VkImageUsageFlags usage, 
     return vkCreateImageView(c->device, &vi, NULL, view) == VK_SUCCESS;
 }
 
-static int image2d_aspect(uint32_t w, uint32_t h, VkFormat f, VkImageUsageFlags usage, VkImageAspectFlags aspect,
-                          VkImage *img, VmaAllocation *mem, VkImageView *view) {
-    const VkCtx *c = vk_ctx();
-    VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = f,
-                            .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
-                            .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = usage,
-                            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
-    VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
-    if (vmaCreateImage(c->vma, &ii, &ai, img, mem, NULL) != VK_SUCCESS) return 0;
-    VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = *img,
-                                .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = f,
-                                .subresourceRange = {aspect, 0, 1, 0, 1}};
-    return vkCreateImageView(c->device, &vi, NULL, view) == VK_SUCCESS;
-}
-
+// A third scene size evicts an entry. Its images and views may be in flight or named by the recording open on this
+// thread (vk_dlaa_swap_view goes into replay descriptors), which a device wait does not cover: they go through the
+// deferred frees, stamped with that recording's value. The DLSS feature has no such path: it goes after an idle wait,
+// which needs every queue's lock since the present thread and upload batches submit meanwhile.
 static void free_size(struct Size *e) {
-    const VkCtx *c = vk_ctx();
-    vkDeviceWaitIdle(c->device);   // a third scene size: the evicted images may still be in flight
-    if (e->out_view) vkDestroyImageView(c->device, e->out_view, NULL);
-    if (e->mv_view) vkDestroyImageView(c->device, e->mv_view, NULL);
-    if (e->out) vmaDestroyImage(c->vma, e->out, e->out_mem);
-    if (e->mv) vmaDestroyImage(c->vma, e->mv, e->mv_mem);
-    if (e->mask_view) vkDestroyImageView(c->device, e->mask_view, NULL);
-    if (e->mask) vmaDestroyImage(c->vma, e->mask, e->mask_mem);
+    vk_defer_view(e->out_view);
+    vk_defer_view(e->mv_view);
+    if (e->out) vk_defer_image(e->out, e->out_mem);
+    if (e->mv) vk_defer_image(e->mv, e->mv_mem);
+    vk_defer_view(e->mask_view);
+    if (e->mask) vk_defer_image(e->mask, e->mask_mem);
     for (int i = 0; i < 2; i++) {
-        if (e->chars_view[i]) vkDestroyImageView(c->device, e->chars_view[i], NULL);
-        if (e->chars[i]) vmaDestroyImage(c->vma, e->chars[i], e->chars_mem[i]);
+        vk_defer_view(e->chars_view[i]);
+        if (e->chars[i]) vk_defer_image(e->chars[i], e->chars_mem[i]);
     }
-    if (e->feat) N.release(e->feat);
+    if (e->feat) {
+        vk_queue_lock();
+        vkDeviceWaitIdle(vk_ctx()->device);
+        vk_queue_unlock();
+        N.release(e->feat);
+    }
     memset(e, 0, sizeof *e);
 }
 
@@ -827,23 +829,14 @@ static int mv_pass(VkExec *ex, struct Size *e, VkImageView zv, float jx, float j
     VkCommandBuffer cb = ex->cb;
     uint32_t w = e->w, h = e->h;
     VkDescriptorBufferInfo cam;
-    if (!mv_init() || !D.cam_addr || !vk_usnap_find(D.cam_addr, CAM_BLOCK, UINT32_MAX, 4, &cam)) {
+    if (!mv_init() || !D.cam_addr || !vk_usnap_find(D.cam_addr, CAM_BLOCK, UINT32_MAX, 4, &cam, NULL)) {
         D.mv_none++;
         D.cam_prev_ok = 0;
         e->chars_ok = 0;
         return 0;
     }
     // this frame's view-projection as the snapshot holds it, for the reprojection; kept as last frame's for the next
-    const float *cr_full = (const float *)vk_usnap_bytes(D.cam_addr, 256);
-    if (cr_full) {
-        memcpy(D.fg_cam_raw, cr_full, 256);
-        D.fg_cam_ok = 1;
-        D.fgc_cam_ok++;
-    } else {
-        D.fg_cam_ok = 0;
-        D.fgc_cam_miss++;
-    }
-    const float *cr = cr_full ? cr_full + 12 : (const float *)vk_usnap_bytes(D.cam_addr + 48, 64);
+    const float *cr = (const float *)vk_usnap_bytes(D.cam_addr + 48, 64);
     double cur_vp[16], m[16], ci[16];
     int have_m = 0;
     float osx = 0.0f, osy = 0.0f;
@@ -1032,13 +1025,13 @@ fail:
     return 0;
 }
 
+// A fourth size: the evicted images may be in flight or named by the open recording, so they go through the deferred
+// frees (as free_size's images).
 static void free_snap(struct Snap *s) {
-    const VkCtx *c = vk_ctx();
-    vkDeviceWaitIdle(c->device);   // a fourth size: the evicted images may still be in flight
-    if (s->before_view) vkDestroyImageView(c->device, s->before_view, NULL);
-    if (s->mask_view) vkDestroyImageView(c->device, s->mask_view, NULL);
-    if (s->before) vmaDestroyImage(c->vma, s->before, s->before_mem);
-    if (s->mask) vmaDestroyImage(c->vma, s->mask, s->mask_mem);
+    vk_defer_view(s->before_view);
+    vk_defer_view(s->mask_view);
+    if (s->before) vk_defer_image(s->before, s->before_mem);
+    if (s->mask) vk_defer_image(s->mask, s->mask_mem);
     memset(s, 0, sizeof *s);
 }
 
@@ -1088,6 +1081,91 @@ static void mask_snapshot(VkExec *ex, const VkExecTarget *t) {
     full_barrier(ex->cb);
     ex->recorded += 2;
     R.cur = s;
+}
+
+// ---------------------------------------------------------------- motion depth
+// The depth the motion vectors, the upscaler and frame generation read while frame generation follows the scene: the
+// scene depth copied at arming, before the first pass into the lit scene. That pass draws, besides the transparents, the foliage the camera is inside or right
+// behind, faded out and blended over the scene, and those draws still write depth: with the camera in a canopy
+// (Korok Forest) the scene depth at the end of the scene held a layer of leaves about half a metre away over the whole
+// screen (frame dump: nearest depth 0.975 after the G-buffer, 0.79 after that pass, the sky covered), invisible in the
+// picture. The camera pass reprojected that layer (hundreds of pixels of motion while the camera turned, worse than
+// none), the per-object pass's depth test hid every object behind it, and frame generation showed the world twice.
+// Opaque geometry is drawn into the G-buffer before arming; what that pass draws is blended.
+// With frame generation off DLSS and FSR read the scene depth at the end of the scene, as before the copy: on DLSS in an
+// ordinary forest the copy moved the camera warp error from 0.0209 to 0.0229 (PR #1496 thread, RTX 4080 SUPER), so the
+// upscalers alone keep their inputs until the copy is judged for them.
+static int zc_alloc(VkCommandBuffer cb, uint32_t w, uint32_t h) {
+    if (D.zc && D.zc_w == w && D.zc_h == h) return 1;
+    const VkCtx *c = vk_ctx();
+    if (D.zc) {
+        vkDeviceWaitIdle(c->device);   // another scene size: the old copy may still be read
+        vkDestroyImageView(c->device, D.zc_view, NULL);
+        vmaDestroyImage(c->vma, D.zc, D.zc_mem);
+        D.zc = VK_NULL_HANDLE, D.zc_view = VK_NULL_HANDLE;
+    }
+    VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
+                            .format = VK_FORMAT_D32_SFLOAT, .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1,
+                            .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                            .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                     VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+    VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+    if (vmaCreateImage(c->vma, &ii, &ai, &D.zc, &D.zc_mem, NULL) != VK_SUCCESS) return D.zc = VK_NULL_HANDLE, 0;
+    VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = D.zc,
+                                .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = VK_FORMAT_D32_SFLOAT,
+                                .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}};
+    if (vkCreateImageView(c->device, &vi, NULL, &D.zc_view) != VK_SUCCESS) {
+        vmaDestroyImage(c->vma, D.zc, D.zc_mem);
+        return D.zc = VK_NULL_HANDLE, 0;
+    }
+    VkImageMemoryBarrier2 ib = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                                .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                                .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = D.zc,
+                                .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}};
+    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1,
+                           .pImageMemoryBarriers = &ib};
+    vkCmdPipelineBarrier2(cb, &di);
+    D.zc_w = w, D.zc_h = h;
+    return 1;
+}
+
+// At arming, outside any pass, with frame generation on: D.depth (just set by vk_dlaa_plan) into the copy.
+// TOTK_MV_DEPTH_COPY=0 takes no copy, and the motion, the upscaler and frame generation read the scene depth as it is at
+// the end of the scene.
+static void depth_snapshot(VkExec *ex) {
+    static int on = -1;
+    if (on < 0) on = rt_knob("MV_DEPTH_COPY", "1");
+    const VkExecTarget *z = &D.depth;
+    D.zc_src = VK_NULL_HANDLE;
+    if (!on || !D.fg || !z->image || z->format != VK_FORMAT_D32_SFLOAT || z->is3d || !zc_alloc(ex->cb, z->width, z->height))
+        return;
+    vk_exec_barrier(ex);
+    VkImageCopy c = {.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, z->level, z->base_layer, 1},
+                     .dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1}, .extent = {z->width, z->height, 1}};
+    vkCmdCopyImage(ex->cb, z->image, VK_IMAGE_LAYOUT_GENERAL, D.zc, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+    full_barrier(ex->cb);
+    ex->recorded += 2;
+    D.zc_src = z->image;
+}
+
+// The depth for this frame's motion, upscaler and frame generation: the copy when frame generation is on and it was
+// taken of D.depth this frame, else D.depth itself (DLAA before the effects arms at another point). *tmp holds the substitute; *zv gets its view.
+static const VkExecTarget *motion_depth(VkExecTarget *tmp, VkImageView *zv) {
+    const VkExecTarget *z = &D.depth;
+    if (D.fg && D.zc_src && D.zc_src == z->image && D.zc_w == z->width && D.zc_h == z->height) {
+        *tmp = *z;
+        tmp->image = D.zc, tmp->level = 0, tmp->base_layer = 0;
+        *zv = D.zc_view;
+        return tmp;
+    }
+    *zv = vk_exec_target_view(z->img, z->format, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_DEPTH_BIT, z->level,
+                              z->base_layer, 1, 0);
+    return z;
 }
 
 // Before DLSS: the mask from the copy and the light target (view cv). NULL: none this frame.
@@ -1429,7 +1507,7 @@ static void cam_unjitter(VkExec *ex) {
         VkDescriptorBufferInfo bi;
         float sx, sy;
         const float *b = (const float *)vk_usnap_bytes(blocks[i], 0xb0);
-        if (!b || !cam_offset(blocks[i], &sx, &sy) || !vk_usnap_find(blocks[i], 0xb0, UINT32_MAX, 4, &bi)) continue;
+        if (!b || !cam_offset(blocks[i], &sx, &sy) || !vk_usnap_find(blocks[i], 0xb0, UINT32_MAX, 4, &bi, NULL)) continue;
         if (!any) full_barrier(ex->cb);   // the scene's draws read the jittered rows until here
         any |= unj_put(ex->cb, b, sx, sy, bi.buffer, bi.offset);
     }
@@ -1477,21 +1555,14 @@ static int scene_shaped(const VkExecTarget *c) {
 }
 
 // FSR's half of evaluate (FSR 3.1: vk_fsr3.cpp, FSR 4: vk_ffx.c), after the motion vectors and the recorder's drain:
-// the camera, the time step and the history reset, then the dispatch into e->out. Both engines get the same inputs.
-// 0 when it failed (DLAA is then off for the run). The camera comes from the scene camera block's rows 0-10 (vk_fg.cpp
-// vk_fg_camera, which frame generation reads too: FSR wants the near and far planes and the vertical field of view
-// for its depth tests); a cut there (a cutscene's camera jump) starts a new history. The block's bytes are the
-// snapshot's host copy, which vk_usnap.c keeps while the per-object motion runs (vk_objmv_wanted, so with FSR).
+// the time step, then the dispatch into e->out. Both engines get the same inputs.
+// 0 when it failed (DLAA is then off for the run). cam: the camera evaluate read (FSR wants the near and far planes
+// and the vertical field of view for its depth tests).
 static int fsr_evaluate(VkExec *ex, struct Size *e, const VkExecTarget *t, const VkExecTarget *z, uint32_t ow,
-                        uint32_t oh, float jx, float jy, int timed) {
-    static VkFgScene cam = {.near_m = 0.1f, .far_m = 25000.0f, .fov_y = 0.8727f};   // until the first camera read
+                        uint32_t oh, float jx, float jy, int timed, const VkFgScene *cam) {
     // the SDK takes whole images: the scene's targets are level 0, layer 0 of their own images
     if (t->level || t->base_layer || z->level || z->base_layer || z->format != VK_FORMAT_D32_SFLOAT)
         return dl_fail("FSR input (not level 0, layer 0 of a colour and a D32F depth image)", 0), 0;
-    const float *rows = D.cam_addr ? (const float *)vk_usnap_bytes(D.cam_addr, 11 * 16) : NULL;
-    int cut = rows && vk_fg_camera(rows, nvn_depth_minus_w(), D.cam_dr, &cam);
-    if (D.last_color != t->image) D.reset = 1, D.why[2]++, D.last_color = t->image;
-    if (cut) D.reset = 1, D.why[1]++;
     uint64_t now = plat_now_ns();
     double dt = D.last_eval_ns ? (now - D.last_eval_ns) / 1e6 : 0;
     D.last_eval_ns = now;
@@ -1499,28 +1570,31 @@ static int fsr_evaluate(VkExec *ex, struct Size *e, const VkExecTarget *t, const
     // without (vk_dlaa_skip_draw), so without it FSR's picture is softer than the game's own
     int sharp = cfg_int("TOTK_FSR_SHARPNESS");
     sharp = sharp < 0 ? 0 : sharp > 100 ? 100 : sharp;
-    float far_m = cam.infinite || cam.far_m <= cam.near_m ? 1e5f : cam.far_m;
+    float far_m = cam->infinite || cam->far_m <= cam->near_m ? 1e5f : cam->far_m;
     float dt_ms = dt > 0 && dt < 100 ? (float)dt : 16.67f;
     uint64_t c0 = timed ? kern_now_ns() : 0;
     // FidelityFX SSSR (vk_sssr.cpp) over the colour the upscaler is about to read: it binds pipelines and descriptors
     // of its own, so the next draw binds everything again.
-    if (rows && t->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && vk_sssr_on())
-        vk_sssr_exec(ex->cb, (uint64_t)(uintptr_t)t->image, (uint64_t)(uintptr_t)z->image, (uint64_t)(uintptr_t)e->mv,
-                     t->width, t->height, rows, ex->fence),
-            vk_exec_draw_new_cb(ex);
+    const float *rows = D.cam_addr ? (const float *)vk_usnap_bytes(D.cam_addr, 11 * 16) : NULL;
+    if (rows && t->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && vk_sssr_on() &&
+        vk_sssr_exec(ex->cb, (uint64_t)(uintptr_t)t->image, (uint64_t)(uintptr_t)z->image,
+                     (uint64_t)(uintptr_t)e->mv, t->img, t->width, t->height, rows, ex->fence)) {
+        ex->recorded += 16;
+        vk_exec_draw_new_cb(ex);
+    }
     int ok;
     if (D.fsr == UPSCALER_FSR4) {
         VkFfxDispatch fd = {.color = {t->image, t->format, t->width, t->height},
                             .depth = {z->image, z->format, t->width, t->height},
                             .mv = {e->mv, VK_FORMAT_R16G16_SFLOAT, t->width, t->height},
                             .out = {e->out, VK_FORMAT_R16G16B16A16_SFLOAT, ow, oh}, .jx = jx, .jy = jy,
-                            .dt_ms = dt_ms, .cam_near = cam.near_m, .cam_far = far_m, .fov_y = cam.fov_y,
+                            .dt_ms = dt_ms, .cam_near = cam->near_m, .cam_far = far_m, .fov_y = cam->fov_y,
                             .sharpness = sharp / 100.0f, .reset = D.reset, .fence = ex->fence};
         ok = vk_ffx_dispatch(ex->cb, &fd);
     } else {
         Fsr3Frame fr = {.color = t->image, .color_format = t->format, .depth = z->image, .mv = e->mv, .out = e->out,
-                        .w = t->width, .h = t->height, .ow = ow, .oh = oh, .jx = jx, .jy = jy, .near_m = cam.near_m,
-                        .far_m = far_m, .fov_y = cam.fov_y, .dt_ms = dt_ms, .reset = D.reset,
+                        .w = t->width, .h = t->height, .ow = ow, .oh = oh, .jx = jx, .jy = jy, .near_m = cam->near_m,
+                        .far_m = far_m, .fov_y = cam->fov_y, .dt_ms = dt_ms, .reset = D.reset,
                         .sharpness = sharp / 100.0f, .fence = ex->fence};
         ok = fsr3_dispatch(ex->cb, &fr);
     }
@@ -1534,259 +1608,40 @@ static int fsr_evaluate(VkExec *ex, struct Size *e, const VkExecTarget *t, const
     return 1;
 }
 
-// ---------------------------------------------------------------- DLSS Frame Generation (DLSS-G, TOTK_DLSS_FG)
-#define FG_SLOTS 3
-#define FG_MAX_GEN VK_DLSSG_MAX_GEN   // 6x: five generated frames. Lower multipliers use the front of that
-static struct {
-    int on, failed, reset;
-    uint32_t ow, oh, sw, sh, internal_w, internal_h;
-    VkFormat fmt;
-    NgxHandle *feat;
-    NgxParam *params;
-    VkSemaphore timeline_sem;
-    VkCommandPool pool;
-    VkCommandBuffer cb[FG_SLOTS];
-    VkFence fence[FG_SLOTS];
-    VkImage out[FG_SLOTS][FG_MAX_GEN];
-    VmaAllocation out_mem[FG_SLOTS][FG_MAX_GEN];
-    VkImageView out_view[FG_SLOTS][FG_MAX_GEN];
-    uint32_t created_max;    // MultiFrameCountMax the feature was created with
-    VkImage bb_img[FG_SLOTS];
-    VkFormat bb_fmt[FG_SLOTS];
-    VkImageView bb_view[FG_SLOTS];
-
-    // The frame's own copies of the scene depth and motion vectors (fg_snapshot), one per slot in flight
-    VkImage snap_depth[FG_SLOTS];
-    VmaAllocation snap_depth_mem[FG_SLOTS];
-    VkImageView snap_depth_view[FG_SLOTS];
-    VkImage snap_mv[FG_SLOTS];
-    VmaAllocation snap_mv_mem[FG_SLOTS];
-    VkImageView snap_mv_view[FG_SLOTS];
-    uint32_t snap_w, snap_h, snap_n;
-    uint32_t snap_seen;   // snap_n at the last evaluation: a present with the same count has no new scene
-    uint64_t stale;       // presents that went out without generated images for that reason
-    VkFormat snap_fmt;
-
-    uint32_t slot;
-    uint64_t evals, ready_count, missed_scene;
-    VkDescriptorSetLayout sky_dsl;
-    VkPipelineLayout sky_layout;
-    VkPipeline sky_pipe;
-    VkSampler sky_samp;
-    int sky_ok;
-    float cam_view_to_clip[16];
-    float cam_clip_to_view[16];
-    float cam_clip_to_prev_clip[16];
-    float cam_prev_clip_to_clip[16];
-    float cam_prev_vp[16];
-    int cam_prev_ok;
-} FG;
-
-static void fg_mat4_from_rows(const float *r0, const float *r1, const float *r2, const float *r3, double m[16]) {
-    for (int k = 0; k < 4; k++) {
-        m[0 * 4 + k] = r0[k];
-        m[1 * 4 + k] = r1[k];
-        m[2 * 4 + k] = r2[k];
-        m[3 * 4 + k] = r3[k];
-    }
+static int fg_depth_ok(const VkExecTarget *z, uint32_t w, uint32_t h) {
+    if (!z->level && !z->base_layer && z->format == VK_FORMAT_D32_SFLOAT && z->width == w && z->height == h) return 1;
+    static int said;
+    if (!said) said = 1, rt_log("fg: the scene depth is not the first level and layer of a D32F image of the light "
+                                "target's size (format %d, level %u, layer %u): no frame generation",
+                                (int)z->format, z->level, z->base_layer);
+    return 0;
 }
 
-static void fg_mat4_mul(const double a[16], const double b[16], double o[16]) {
-    for (int r = 0; r < 4; r++)
-        for (int c = 0; c < 4; c++) {
-            double v = 0;
-            for (int k = 0; k < 4; k++) v += a[r * 4 + k] * b[k * 4 + c];
-            o[r * 4 + c] = v;
-        }
-}
-
-static void fg_mat4_to_float(const double m[16], float o[16]) {
-    for (int i = 0; i < 16; i++) o[i] = (float)m[i];
-}
-
-static void fg_free_snaps(const VkCtx *c) {
-    for (int i = 0; i < FG_SLOTS; i++) {
-        if (FG.snap_depth_view[i]) vkDestroyImageView(c->device, FG.snap_depth_view[i], NULL), FG.snap_depth_view[i] = VK_NULL_HANDLE;
-        if (FG.snap_depth[i]) vmaDestroyImage(c->vma, FG.snap_depth[i], FG.snap_depth_mem[i]), FG.snap_depth[i] = VK_NULL_HANDLE;
-        if (FG.snap_mv_view[i]) vkDestroyImageView(c->device, FG.snap_mv_view[i], NULL), FG.snap_mv_view[i] = VK_NULL_HANDLE;
-        if (FG.snap_mv[i]) vmaDestroyImage(c->vma, FG.snap_mv[i], FG.snap_mv_mem[i]), FG.snap_mv[i] = VK_NULL_HANDLE;
-    }
-    FG.snap_w = FG.snap_h = 0;
-    D.fg_depth = D.fg_mv = VK_NULL_HANDLE, D.fg_depth_view = D.fg_mv_view = VK_NULL_HANDLE, D.fg_scene_ok = 0;
-}
-
-// Frame generation reads the scene depth and the motion vectors after the frame was submitted, on its own command buffer.
-// By then the game may have drawn over the depth again and a scene-size entry may have been freed, so it works from copies
-// of its own, made here in the order of the frame: right after the pass that wrote them. A ring of FG_SLOTS keeps the copy
-// an earlier generation still reads from being overwritten (the copy waits for it through the barrier, as both run on
-// the one queue). Does nothing, and costs nothing, while frame generation is off. Returns 0 when there is no copy.
-static int fg_snapshot(VkCommandBuffer cb, VkImage depth, VkFormat dfmt, VkImage mv, uint32_t w, uint32_t h) {
-    if (!cfg_bool("TOTK_DLSS_FG")) return 0;
-    const VkCtx *c = vk_ctx();
-    if (FG.snap_depth[0] && (FG.snap_w != w || FG.snap_h != h || FG.snap_fmt != dfmt)) {
-        vkDeviceWaitIdle(c->device);   // another scene size: the old copies may still be read
-        fg_free_snaps(c);
-    }
-    if (!FG.snap_depth[0]) {
-        VkImageUsageFlags u = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-        VkImageMemoryBarrier2 b[2 * FG_SLOTS];
-        for (int i = 0; i < FG_SLOTS; i++) {
-            if (!image2d_aspect(w, h, dfmt, u, VK_IMAGE_ASPECT_DEPTH_BIT, &FG.snap_depth[i], &FG.snap_depth_mem[i],
-                                &FG.snap_depth_view[i]) ||
-                !image2d_aspect(w, h, VK_FORMAT_R16G16_SFLOAT, u, VK_IMAGE_ASPECT_COLOR_BIT, &FG.snap_mv[i], &FG.snap_mv_mem[i],
-                                &FG.snap_mv_view[i])) {
-                rt_log("dlssg: the depth and motion vector copies could not be made: DLSS-G off");
-                vkDeviceWaitIdle(c->device);
-                fg_free_snaps(c);
-                FG.failed = 1;
-                return 0;
-            }
-            for (int k = 0; k < 2; k++)
-                b[2 * i + k] = (VkImageMemoryBarrier2){
-                    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-                    .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                    .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                    .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                    .image = k ? FG.snap_mv[i] : FG.snap_depth[i],
-                    .subresourceRange = {k ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}};
-        }
-        VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 2 * FG_SLOTS,
-                               .pImageMemoryBarriers = b};
-        vkCmdPipelineBarrier2(cb, &di);
-        FG.snap_w = w, FG.snap_h = h, FG.snap_fmt = dfmt;
-    }
-    uint32_t i = FG.snap_n++ % FG_SLOTS;
-    full_barrier(cb);   // the pass that wrote the depth and the vectors, and whatever still reads this slot
-    VkImageCopy dc = {.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1},
-                      .extent = {w, h, 1}};
-    VkImageCopy mc = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                      .extent = {w, h, 1}};
-    vkCmdCopyImage(cb, depth, VK_IMAGE_LAYOUT_GENERAL, FG.snap_depth[i], VK_IMAGE_LAYOUT_GENERAL, 1, &dc);
-    vkCmdCopyImage(cb, mv, VK_IMAGE_LAYOUT_GENERAL, FG.snap_mv[i], VK_IMAGE_LAYOUT_GENERAL, 1, &mc);
-    full_barrier(cb);
-    D.fg_depth = FG.snap_depth[i], D.fg_depth_view = FG.snap_depth_view[i], D.fg_depth_fmt = dfmt;
-    D.fg_mv = FG.snap_mv[i], D.fg_mv_view = FG.snap_mv_view[i];
-    return 1;
+// Frame generation beside the upscaler: the SDK's prepare on the upscaler's own inputs, before the upscaler runs.
+// The motion image is fg_motion's but for the per-object pass, which the upscaler always has: render pixels without
+// the jitter. The depth is the jittered one; the SDK's blobs read depth and motion at the same render pixel and never
+// use the jitter (FFX_FRAMEINTERPOLATION_OPTION_LOW_RES_MOTION_VECTORS, tools/ffx_shaders.py).
+static void fg_prepare(VkExec *ex, const struct Size *e, const VkExecTarget *z, VkImageView zv, const VkFgScene *cam,
+                       float jx, float jy, int reset) {
+    if (!fg_depth_ok(z, e->w, e->h)) return;
+    uint64_t c0 = kern_now_ns();
+    unsigned o[2], sc[2];
+    res_sizes(o, sc);
+    VkFgScene s = *cam;
+    s.depth = z->image, s.depth_view = zv, s.mv = e->mv, s.mv_view = e->mv_view;
+    s.w = e->w, s.h = e->h, s.ow = o[0], s.oh = o[1];
+    s.jx = jx, s.jy = jy, s.jit_in_cam = cam_mode(), s.reset = reset;
+    D.fg_mv_ok = vk_fg_prepare(ex->cb, &s);
+    ex->recorded += 2;
+    vk_fg_cpu(kern_now_ns() - c0);
 }
 
 // dst: the target DLSS's picture goes to, NULL for the light target itself (DLAA in place).
-
-// ---- DLSS 5 Neural Rendering (NGX feature 18, docs/dlss5-nr.md) ------------------------------------------------
-// The community runtime nvngx_dlssnr.dll sits beside the executable and NGX answers DLSSNR.Available = 1 with it
-// (TOTK_DLSS_NR=1 logs that at startup, runtime/dlss_nr.c). This runs the pass at 1:1, the DLAA carrier the community
-// projects use at 100 %, and skips DLAA for that frame: the output target is the DLSS one, so the rest of the frame
-// path is unchanged. Off unless TOTK_DLSS_NR is set; any refusal from NGX falls back to plain DLAA for the run.
-static struct { int tried, ok, failed, intensity; NgxHandle *feat; } NR;
-
-static int nr_on(void) {
-    static int v = -1;
-    if (v < 0) {
-        const char *s = cfg_get("TOTK_DLSS_NR");
-        v = s && *s && strcmp(s, "0") != 0;
-    }
-    return v;
-}
-
-static int nr_evaluate(VkExec *ex, struct Size *e, const VkExecTarget *t, const VkExecTarget *z, VkImageView cv,
-                       VkImageView zv, uint32_t w, uint32_t h, float jx, float jy) {
-    if (!nr_on() || NR.failed || w != e->ow || h != e->oh) return 0;   // 1:1 only (the DLAA carrier)
-    NgxParam *p = D.params;
-    if (!p) return 0;
-    static int cfg_read;
-    if (!cfg_read) {
-        cfg_read = 1;
-        const char *iv = cfg_get("TOTK_DLSS_NR_INTENSITY");
-        NR.intensity = iv && *iv ? atoi(iv) : 100;
-        if (NR.intensity < 0) NR.intensity = 0;
-        if (NR.intensity > 100) NR.intensity = 100;
-    }
-    VkCommandBuffer cb = ex->cb;
-    p_setu(p, "CreationNodeMask", 1);
-    p_setu(p, "VisibilityNodeMask", 1);
-    p_setu(p, "Width", w);
-    p_setu(p, "Height", h);
-    p_setu(p, "OutWidth", e->ow);
-    p_setu(p, "OutHeight", e->oh);
-    p_setf(p, "Jitter.Offset.X", jx);
-    p_setf(p, "Jitter.Offset.Y", jy);
-    // The runtime reads RGBA16F; the port's colour target is R11G11B10 (runtime/vk_nr.c does the conversion)
-    VkImage nrc_img = VK_NULL_HANDLE;
-    VkImageView nrc_view = VK_NULL_HANDLE;
-    if (!vk_nr_convert(cb, cv, w, h, &nrc_img, &nrc_view)) return 0;
-    NgxResourceVK rc = res_image(nrc_view, nrc_img, VK_FORMAT_R16G16B16A16_SFLOAT, w, h, VK_IMAGE_ASPECT_COLOR_BIT, 0);
-    NgxResourceVK ro = res_image(e->out_view, e->out, VK_FORMAT_R16G16B16A16_SFLOAT, e->ow, e->oh,
-                                 VK_IMAGE_ASPECT_COLOR_BIT, 1);
-    NgxResourceVK rz = res_image(zv, z->image, z->format, w, h, VK_IMAGE_ASPECT_DEPTH_BIT, 0);
-    NgxResourceVK rm = res_image(e->mv_view, e->mv, VK_FORMAT_R16G16_SFLOAT, w, h, VK_IMAGE_ASPECT_COLOR_BIT, 0);
-    // The runtime's own parameter names (its strings; docs/dlss5-nr.md)
-    p_setp(p, "DLSSNR.Color", &rc);
-    p_setp(p, "DLSSNR.Depth", &rz);
-    p_setp(p, "DLSSNR.MVec", &rm);
-    p_setp(p, "DLSSNR.Output", &ro);
-    p_setp(p, "DLSSNR.Backbuffer", &rc);   // the runtime lists it; the community carriers pass the same picture
-    p_setu(p, "DLSSNR.Width", w);
-    p_setu(p, "DLSSNR.Height", h);
-    p_seti(p, "DLSSNR.DepthInverted", 0);   // the composite's D32 is 0 near .. 1 far
-    // TOTK_DLSS_NR_MV: 0 pixels, as DLSS takes them; 1 UV (1/w, 1/h); 2 UV with the sign flipped; 3 pixels flipped
-    static int mv_mode = -1;
-    if (mv_mode < 0) {
-        const char *v = cfg_get("TOTK_DLSS_NR_MV");
-        mv_mode = v && *v ? atoi(v) : 0;
-    }
-    float sx = 1.0f, sy = 1.0f;
-    if (mv_mode == 1 || mv_mode == 2) sx = 1.0f / (float)w, sy = 1.0f / (float)h;
-    if (mv_mode == 2 || mv_mode == 3) sx = -sx, sy = -sy;
-    p_setf(p, "DLSSNR.MVecScaleX", sx);
-    p_setf(p, "DLSSNR.MVecScaleY", sy);
-    p_setf(p, "MV.Scale.X", sx);
-    p_setf(p, "MV.Scale.Y", sy);
-    p_setf(p, "DLSSNR.Intensity", (float)NR.intensity / 100.0f);
-    // The sizes the runtime's subrect vocabulary asks for: the whole image, and 1:1 (the carrier scale)
-    p_setf(p, "DLSSNR.ScalingRatio", 1.0f);
-    static const char *const imgs[] = {"Color", "Depth", "MVec", "Output"};
-    char key[64];
-    for (int i = 0; i < 4; i++) {
-        snprintf(key, sizeof key, "DLSSNR.%sSubrectBaseX", imgs[i]), p_setu(p, key, 0);
-        snprintf(key, sizeof key, "DLSSNR.%sSubrectBaseY", imgs[i]), p_setu(p, key, 0);
-        snprintf(key, sizeof key, "DLSSNR.%sSubrectWidth", imgs[i]), p_setu(p, key, w);
-        snprintf(key, sizeof key, "DLSSNR.%sSubrectHeight", imgs[i]), p_setu(p, key, h);
-    }
-    p_seti(p, "DLSSNR.UseAutoMask", 0);
-    p_seti(p, "DLSSNR.UICorrection", 0);   // the HUD is drawn after this point: there is no UI in the colour
-    p_seti(p, "DLSSNR.MaskBlendMode", 0);
-    p_seti(p, "DLSSNR.Style", 0);
-    p_seti(p, "DLSSNR.Hint.Render.Preset", 0);   // the runtime's own default network
-    p_seti(p, "DLSSNR.Enabled", 1);
-    p_seti(p, "DLSSNR.Reset", D.reset);
-    if (!NR.feat) {
-        if (NR.tried) return 0;
-        NR.tried = 1;
-        NgxResult r = N.create(cb, 18, p, &NR.feat);
-        if (!NGX_OK(r) || !NR.feat) {
-            rt_log("dlss_nr: feature 18 could not be created (%08x): plain DLAA stays", (unsigned)r);
-            NR.failed = 1;
-            return 0;
-        }
-        rt_log("dlss_nr: feature 18 created at %ux%u, intensity %d%%", w, h, NR.intensity);
-    }
-    NgxResult r = N.evaluate(cb, NR.feat, p, NULL);
-    if (!NGX_OK(r)) {
-        rt_log("dlss_nr: feature 18 evaluation failed (%08x): plain DLAA stays", (unsigned)r);
-        NR.failed = 1;
-        return 0;
-    }
-    static int logged;
-    if (!logged) {
-        logged = 1;
-        rt_log("dlss_nr: rendering through feature 18 at %ux%u", w, h);
-    }
-    NR.ok = 1;
-    return 1;
-}
-
 static void evaluate(VkExec *ex, const VkExecTarget *dst) {
-    const VkExecTarget *t = &D.color, *z = &D.depth;
+    const VkExecTarget *t = &D.color, *z;
+    VkExecTarget zt;
+    VkImageView zv;
+    z = motion_depth(&zt, &zv);   // the depth from before the blended foliage
     if (!dst) dst = t;
     uint32_t w = t->width, h = t->height, ow = dst->width, oh = dst->height;
     VkCommandBuffer cb = ex->cb;
@@ -1801,12 +1656,11 @@ static void evaluate(VkExec *ex, const VkExecTarget *dst) {
     if (e != D.last) D.reset = 1, D.why[0]++, e->chars_ok = 0;   // another size's history is from another moment
     if (!D.fsr && !D.params && !NGX_OK(N.alloc_params(&D.params))) return dl_fail("parameter allocation", 0);
     NgxParam *p = D.params;
-    VkImageView zv = vk_exec_target_view(z->img, z->format, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_DEPTH_BIT, z->level,
-                                         z->base_layer, 1, 0);
     float jx = D.jit_used ? D.ux : 0.0f, jy = D.jit_used ? D.uy : 0.0f;
     static int no_mv = -1;
     if (no_mv < 0) no_mv = !rt_knob("DLAA_MV", "1");   // TOTK_DLAA_MV=0: zero motion (test)
     int masked = 0;
+    if (D.fg) vk_fg_mark(cb, FG_T_MV0);
     if (no_mv || !mv_pass(ex, e, zv, jx, jy, D.fsr ? 0.0f : char_bias(), &masked, 1)) {
         VkClearColorValue zero = {{0, 0, 0, 0}};
         VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
@@ -1814,21 +1668,29 @@ static void evaluate(VkExec *ex, const VkExecTarget *dst) {
         full_barrier(cb);
         if (!no_mv) D.reset = 1, D.why[1]++;   // no camera: the history cannot be moved along
     }
+    if (D.fg) vk_fg_mark(cb, FG_T_MV1);
+    // The camera from the scene camera block's rows 0-10 (vk_fg.cpp vk_fg_camera), once a frame: it tells a cut (a
+    // cutscene's camera jump) by its last call, and a cut starts a new history for FSR and for frame generation. The
+    // block's bytes are the snapshot's host copy, which vk_usnap.c keeps while the per-object motion runs
+    // (vk_objmv_wanted, so with every upscaler).
+    static VkFgScene cam = {.near_m = 0.1f, .far_m = 25000.0f, .fov_y = 0.8727f};   // until the first camera read
+    const float *rows = (D.fsr || D.fg) && D.cam_addr ? (const float *)vk_usnap_bytes(D.cam_addr, 11 * 16) : NULL;
+    int cut = rows && vk_fg_camera(rows, nvn_depth_minus_w(), D.cam_dr, &cam);
+    if (D.last_color != t->image) D.reset = 1, D.why[2]++, D.last_color = t->image;
+    if (cut && D.fsr) D.reset = 1, D.why[1]++;
     VkImageView cv = vk_exec_target_view(t->img, t->format, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, t->level,
                                          t->base_layer, 1, 0);
     struct Snap *mk = !D.fsr && D.mv_samp ? mask_pass(cb, cv, w, h) : NULL;   // a bias mask is DLSS's only
+    if (D.fg) fg_prepare(ex, e, z, zv, &cam, jx, jy, D.reset || cut || !rows);
     int timed = T.on > 0 && T.used[T.slot];   // mv_pass began this frame's slot
     if (timed) times_mark(cb, T_DL0);
     uint64_t c0 = timed ? kern_now_ns() : 0;
     rec_drain();   // NGX and FSR record into the command buffer themselves: the recorder thread must have made every call
     if (timed) T.cpu_drain += kern_now_ns() - c0;
     if (D.fsr) {
-        if (!fsr_evaluate(ex, e, t, z, ow, oh, jx, jy, timed)) return;
+        if (!fsr_evaluate(ex, e, t, z, ow, oh, jx, jy, timed, &cam)) return;
         goto engine_done;
     }
-    // DLSS 5 Neural Rendering, when its runtime is beside the executable and TOTK_DLSS_NR is set: it renders the
-    // frame itself (1:1), so DLAA is skipped for it.
-    if (nr_evaluate(ex, e, t, z, cv, zv, w, h, jx, jy)) goto engine_done;
     if (!e->feat) {
         p_setu(p, "CreationNodeMask", 1);
         p_setu(p, "VisibilityNodeMask", 1);
@@ -1862,19 +1724,6 @@ static void evaluate(VkExec *ex, const VkExecTarget *dst) {
         int q = perf_quality(w, ow), pr = q == 0 ? pm : q == 3 ? pl : pk;
         rt_log("dlaa: DLSS feature created at %ux%u -> %ux%u, quality value %d, preset %c (scene format %d, depth format "
                "%d)", w, h, ow, oh, q, 'A' + pr - 1, (int)t->format, (int)z->format);
-    }
-    if (D.last_color != t->image) D.reset = 1, D.why[2]++, D.last_color = t->image;
-    if (D.reset) D.fg_reset = 1;
-    D.fg_scene_ok = 1;
-    D.fgc_scene_ok++;
-    if (D.fgc_scene_ok % 300 == 0)
-        rt_log("dlaa_fg: scene_ok=%llu cam_ok=%llu cam_miss=%llu (frames with the DLAA point)",
-               (unsigned long long)D.fgc_scene_ok, (unsigned long long)D.fgc_cam_ok, (unsigned long long)D.fgc_cam_miss);
-    if (fg_snapshot(cb, z->image, z->format, e->mv, w, h)) {
-        D.fg_w = w, D.fg_h = h;
-        D.fg_jx = jx, D.fg_jy = jy;
-    } else {
-        D.fg_scene_ok = 0;
     }
     NgxResourceVK rc = res_image(cv, t->image, t->format, w, h, VK_IMAGE_ASPECT_COLOR_BIT, 0);
     NgxResourceVK ro = res_image(e->out_view, e->out, VK_FORMAT_R16G16B16A16_SFLOAT, ow, oh, VK_IMAGE_ASPECT_COLOR_BIT, 1);
@@ -1910,20 +1759,14 @@ static void evaluate(VkExec *ex, const VkExecTarget *dst) {
     // FidelityFX SSSR (vk_sssr.cpp) over the colour DLSS is about to read: it binds pipelines and descriptors of its
     // own, so the next draw binds everything again.
     if (!t->level && !t->base_layer && !z->level && !z->base_layer && t->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
-        (vk_sssr_on() || vk_rt_shadows_on())) {
-        // the ray shadows' smoothing first (it darkens the colour), the reflections after it
-        if (vk_rt_shadows_on()) {
-            const float *rrows = D.cam_addr ? (const float *)vk_usnap_bytes(D.cam_addr, 11 * 16) : NULL;
-            if (rrows) vk_rt_shadow_apply(cb, (uint64_t)(uintptr_t)t->image, w, h, rrows), vk_exec_draw_new_cb(ex);
-        }
-    }
-    if (!t->level && !t->base_layer && !z->level && !z->base_layer && t->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
         vk_sssr_on()) {
         const float *crows = D.cam_addr ? (const float *)vk_usnap_bytes(D.cam_addr, 11 * 16) : NULL;
         if (crows &&
             vk_sssr_exec(cb, (uint64_t)(uintptr_t)t->image, (uint64_t)(uintptr_t)z->image,
-                         (uint64_t)(uintptr_t)e->mv, w, h, crows, ex->fence))
+                         (uint64_t)(uintptr_t)e->mv, t->img, w, h, crows, ex->fence)) {
+            ex->recorded += 16;
             vk_exec_draw_new_cb(ex);
+        }
     }
     c0 = timed ? kern_now_ns() : 0;
     NgxResult r = N.evaluate(cb, e->feat, p, NULL);
@@ -1951,10 +1794,10 @@ engine_done:
     vkCmdBlitImage(cb, mvdebug ? e->mv : maskdebug && mk ? mk->mask : e->out, VK_IMAGE_LAYOUT_GENERAL, dst->image, VK_IMAGE_LAYOUT_GENERAL, 1, &b,
                    VK_FILTER_NEAREST);
     full_barrier(cb);
-    if (dst != t) vk_dlaa_swap_img = t->img, vk_dlaa_swap_view = e->out_view;   // the scaling draw reads DLSS's picture
+    if (dst != t) vk_dlaa_swap_img = t->img, vk_dlaa_swap_view = e->out_view, vk_bind_epoch_bump();   // the scaling draw reads DLSS's picture
     ex->recorded += 4;
     vk_exec_draw_new_cb(ex);   // NGX bound pipelines and descriptor sets of its own: the next draw binds everything again
-    D.jdepth = z->image;
+    D.jdepth = D.depth.image;   // the scene's own depth, not the motion depth's copy
     next_jitter(w, ow);
     cam_unjitter(ex);
     if (++D.evals == 1 || D.evals == 300 || D.evals % 3600 == 0)   // 300: one early line with the frames counted
@@ -1965,6 +1808,189 @@ engine_done:
                (unsigned long long)D.mv_frames, (unsigned long long)D.masked, (unsigned long long)D.mv_none,
                (unsigned long long)D.holds, (unsigned long long)D.why[0], (unsigned long long)D.why[1],
                (unsigned long long)D.why[2], (unsigned long long)R.made, (unsigned long long)R.missed);
+}
+
+// ---------------------------------------------------------------- DLSS frame generation (vk_fg.cpp frame_gen = dlssg)
+// NGX's own frame generation, called directly instead of through Streamline, as Savage Wind does it
+// (https://github.com/Revivedx/SavageWindRecomp @ 28ddccb, runtime/nvn/vulkan/dlss.c vk_dlssg_dispatch, MIT). The
+// feature makes the frames between the previous evaluation's and this one: one evaluation per generated frame, each
+// writing its own image, and NGX's multi frame index picks the moment (1 nearest the previous frame). The strings are
+// NGX's parameter names; the values and matrices are the ones Streamline's DLSS-G guide asks for as well.
+static struct {
+    NgxHandle *feat;
+    NgxParam *params;
+    uint32_t w, h, rw, rh;
+    VkFormat fmt;
+    int count;          // generated for each drawn frame the feature was last used with
+    int failed;         // an evaluation failed: the caller turns frame generation off for the run
+} G;
+
+int vk_dlssg_available(void) { return dlssg_ok && !G.failed; }
+int vk_dlssg_max_mult(void) { return dlssg_ok ? dlssg_max : 2; }
+
+void vk_dlssg_release(void) {
+    if (G.feat && N.release) N.release(G.feat);
+    if (G.params && N.destroy_params) N.destroy_params(G.params);
+    memset(&G, 0, sizeof G);
+    G.fmt = VK_FORMAT_UNDEFINED;
+}
+
+// NGX's matrices are float[4][4], row-major, a row vector times them (D3D's way); ours are row-major, column vectors.
+static void m4_to_ngx(const float *m, float o[4][4]) {
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++) o[r][c] = m[c * 4 + r];
+}
+
+// The parameters that have to be zero (or null) at every evaluation, as Savage Wind sets them: NGX keeps what was set,
+// and a value left from another frame (a subrect, a UI image, HDR) changes the result.
+static const char *const fg_zero_u[] = {
+    "DLSSG.ColorBuffersHDR", "DLSSG.DepthInverted", "DLSSG.AutomodeOverrideReset", "DLSSG.NotRenderingGameFrames",
+    "DLSSG.OrthoProjection", "DLSSG.MvecDilated", "DLSSG.MenuDetectionEnabled",
+    "DLSSG.MVecsSubrectBaseX", "DLSSG.MVecsSubrectBaseY", "DLSSG.MVecsSubrectWidth", "DLSSG.MVecsSubrectHeight",
+    "DLSSG.DepthSubrectBaseX", "DLSSG.DepthSubrectBaseY", "DLSSG.DepthSubrectWidth", "DLSSG.DepthSubrectHeight",
+    "DLSSG.HUDLessSubrectBaseX", "DLSSG.HUDLessSubrectBaseY", "DLSSG.HUDLessSubrectWidth", "DLSSG.HUDLessSubrectHeight",
+    "DLSSG.UISubrectBaseX", "DLSSG.UISubrectBaseY", "DLSSG.UISubrectWidth", "DLSSG.UISubrectHeight",
+    "DLSSG.UIAlphaSubrectBaseX", "DLSSG.UIAlphaSubrectBaseY", "DLSSG.UIAlphaSubrectWidth",
+    "DLSSG.UIAlphaSubrectHeight",
+    "DLSSG.BidirectionalDistortionFieldSubrectBaseX", "DLSSG.BidirectionalDistortionFieldSubrectBaseY",
+    "DLSSG.BidirectionalDistortionFieldSubrectWidth", "DLSSG.BidirectionalDistortionFieldSubrectHeight",
+    "DLSSG.BidirectionalDistortionFieldLowPrecision.IsLowPrecision",
+    "DLSSG.InputBackbufferSubrectBaseX", "DLSSG.InputBackbufferSubrectBaseY", "DLSSG.InputBackbufferSubrectWidth",
+    "DLSSG.InputBackbufferSubrectHeight",
+    "DLSSG.OutputInterpolatedSubrectBaseX", "DLSSG.OutputInterpolatedSubrectBaseY",
+    "DLSSG.OutputInterpolatedSubrectWidth", "DLSSG.OutputInterpolatedSubrectHeight",
+    "DLSSG.OutputRealSubrectBaseX", "DLSSG.OutputRealSubrectBaseY", "DLSSG.OutputRealSubrectWidth",
+    "DLSSG.OutputRealSubrectHeight"};
+static const char *const fg_zero_f[] = {
+    "DLSSG.JitterOffsetX", "DLSSG.JitterOffsetY", "DLSSG.CameraPinholeOffsetX", "DLSSG.CameraPinholeOffsetY",
+    "DLSSG.BidirectionalDistortionFieldLowPrecision.Bias", "DLSSG.BidirectionalDistortionFieldLowPrecision.Scale"};
+// (DLSSG.MinRelativeLinearDepthObjectSeparation is left at NGX's default 40 unless TOTK_DLSSG_SEP names another: the
+// threshold for two surfaces of one object. TOTK_DLSSG_SEP=1000 was reported to keep a player character from taking the
+// background's motion in another NGX integration.)
+static const char *const fg_null[] = {"DLSSG.UI", "DLSSG.UIAlpha", "DLSSG.BidirectionalDistortionField",
+                                      "DLSSG.OutputReal", "DLSSG.OutputDisableInterpolation"};
+
+// The feature is made for the final picture's size and format and the scene's largest extent; a change waits for the
+// GPU (the recorder is drained) and makes it again.
+static int fg_feature(VkCommandBuffer cb, const VkDlssgFrame *f) {
+    // The feature is made for the final picture only: the depth and motion vectors are the scene upscaler's, at the
+    // scene's size, and TotK's dynamic resolution moves that (1600x896, 1432x808, 1280x720 under a 1080p output), so
+    // the feature runs with dynamic resolution on (DLSSG.DynamicResolution) and each evaluation's resources bring
+    // their own extent. A size change is then no reason to make it again (each remake waits for the device, ~90 ms).
+    if (G.feat && G.w == f->w && G.h == f->h && G.fmt == f->color_fmt) {
+        G.rw = f->rw, G.rh = f->rh;   // (dynamic resolution: the extents travel with each evaluation)
+        return 1;
+    }
+    VkCtx *c = vk_ctx();
+    if (!c) return 0;
+    if (G.feat) {
+        vk_queue_lock();
+        vkDeviceWaitIdle(c->device);
+        vk_queue_unlock();
+    }
+    vk_dlssg_release();
+    if (!NGX_OK(N.alloc_params(&G.params)) || !G.params) return 0;
+    p_setu(G.params, "CreationNodeMask", 1);
+    p_setu(G.params, "VisibilityNodeMask", 1);
+    p_setu(G.params, "Width", f->w);
+    p_setu(G.params, "Height", f->h);
+    p_setu(G.params, "DLSSG.BackbufferFormat", (unsigned)f->color_fmt);
+    p_setu(G.params, "DLSSG.Width", f->w);   // (the generic width and height alone are deprecated for it)
+    p_setu(G.params, "DLSSG.Height", f->h);
+    // The motion vectors and depth are at the scene's size, which is not the output's with a scene upscaler and
+    // changes with the game's dynamic resolution: dynamic resolution tells NGX to take each resource's own extent
+    // (InternalWidth/Height are then ignored). Without it NGX assumed the output's 1920x1080, and characters, whose
+    // motion only the vectors carry, came out doubled.
+    p_setu(G.params, "DLSSG.DynamicResolution", 1);
+    p_setu(G.params, "DLSSG.InternalWidth", f->rw);
+    p_setu(G.params, "DLSSG.InternalHeight", f->rh);
+    NgxResult r = N.create(cb, NGX_FEATURE_FRAMEGENERATION, G.params, &G.feat);
+    if (!NGX_OK(r) || !G.feat) {
+        rt_log("dlssg: NGX could not make the frame generation feature (%#x): off for the run", (unsigned)r);
+        if (G.params) N.destroy_params(G.params);
+        G.params = NULL, G.feat = NULL;
+        return 0;
+    }
+    G.w = f->w, G.h = f->h, G.rw = f->rw, G.rh = f->rh, G.fmt = f->color_fmt, G.count = 0;
+    rt_log("dlssg: NGX frame generation feature made at %ux%u (%ux%u depth and motion), format %d", f->w, f->h, f->rw,
+           f->rh, (int)f->color_fmt);
+    return 1;
+}
+
+int vk_dlssg_dispatch(const VkDlssgFrame *f) {
+    if (!vk_dlssg_available() || !f || !f->cb || f->count < 1 || f->count > vk_dlssg_max_mult() - 1) return 0;
+    rec_drain();   // NGX records into cb itself: the recorder must have made every call queued before
+    if (!fg_feature(f->cb, f)) {
+        dlssg_ok = 0, G.failed = 1;
+        return 0;
+    }
+    NgxParam *p = G.params;
+    NgxResourceVK rc = res_image(f->color_view, f->color, f->color_fmt, f->w, f->h, VK_IMAGE_ASPECT_COLOR_BIT, 0);
+    NgxResourceVK rh = res_image(f->hudless_view, f->hudless, f->hudless_fmt, f->w, f->h, VK_IMAGE_ASPECT_COLOR_BIT, 0);
+    NgxResourceVK rz = res_image(f->depth_view, f->depth, f->depth_fmt, f->rw, f->rh, VK_IMAGE_ASPECT_DEPTH_BIT, 0);
+    NgxResourceVK rm = res_image(f->mv_view, f->mv, f->mv_fmt, f->rw, f->rh, VK_IMAGE_ASPECT_COLOR_BIT, 0);
+    p_setp(p, "DLSSG.Backbuffer", &rc);
+    p_setp(p, "DLSSG.MVecs", &rm);
+    p_setp(p, "DLSSG.Depth", &rz);
+    p_setp(p, "DLSSG.HUDLess", &rh);
+    for (size_t i = 0; i < sizeof fg_null / sizeof *fg_null; i++) p_setp(p, fg_null[i], NULL);
+    for (size_t i = 0; i < sizeof fg_zero_u / sizeof *fg_zero_u; i++) p_setu(p, fg_zero_u[i], 0);
+    for (size_t i = 0; i < sizeof fg_zero_f / sizeof *fg_zero_f; i++) p_setf(p, fg_zero_f[i], 0);
+    // (NGX keeps the pointers, not copies: each matrix has its own array, alive until the evaluations are recorded)
+    float m_v2c[4][4], m_c2v[4][4], m_lens[4][4], m_ctp[4][4], m_ptc[4][4];
+    m4_to_ngx(f->view_to_clip, m_v2c), p_setp(p, "DLSSG.CameraViewToClip", m_v2c);
+    m4_to_ngx(f->clip_to_view, m_c2v), p_setp(p, "DLSSG.ClipToCameraView", m_c2v);
+    static const float ident[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    m4_to_ngx(ident, m_lens), p_setp(p, "DLSSG.ClipToLensClip", m_lens);
+    m4_to_ngx(f->clip_to_prev, m_ctp), p_setp(p, "DLSSG.ClipToPrevClip", m_ctp);
+    m4_to_ngx(f->prev_to_clip, m_ptc), p_setp(p, "DLSSG.PrevClipToClip", m_ptc);
+    // The motion vectors are last frame's window position minus this frame's, in render pixels (the same the DLSS
+    // upscaler takes with MV.Scale 1): NGX's scale is 1 as well.
+    // (TOTK_DLSSG_MVSCALE_X/Y: test, flips an axis' convention)
+    const char *msvx = cfg_get("TOTK_DLSSG_MVSCALE_X"), *msvy = cfg_get("TOTK_DLSSG_MVSCALE_Y");
+    p_setf(p, "DLSSG.MvecScaleX", msvx && *msvx ? (float)atof(msvx) : 1.0f);
+    p_setf(p, "DLSSG.MvecScaleY", msvy && *msvy ? (float)atof(msvy) : 1.0f);
+    // The motion and depth inputs cover their whole resource (the subrect the zero pass cleared is the full extent).
+    p_setu(p, "DLSSG.MVecsSubrectWidth", f->rw);
+    p_setu(p, "DLSSG.MVecsSubrectHeight", f->rh);
+    p_setu(p, "DLSSG.DepthSubrectWidth", f->rw);
+    p_setu(p, "DLSSG.DepthSubrectHeight", f->rh);
+    p_setf(p, "DLSSG.CameraPosX", f->cam_pos[0]), p_setf(p, "DLSSG.CameraPosY", f->cam_pos[1]);
+    p_setf(p, "DLSSG.CameraPosZ", f->cam_pos[2]);
+    p_setf(p, "DLSSG.CameraUpX", f->cam_up[0]), p_setf(p, "DLSSG.CameraUpY", f->cam_up[1]);
+    p_setf(p, "DLSSG.CameraUpZ", f->cam_up[2]);
+    p_setf(p, "DLSSG.CameraRightX", f->cam_right[0]), p_setf(p, "DLSSG.CameraRightY", f->cam_right[1]);
+    p_setf(p, "DLSSG.CameraRightZ", f->cam_right[2]);
+    p_setf(p, "DLSSG.CameraFwdX", f->cam_fwd[0]), p_setf(p, "DLSSG.CameraFwdY", f->cam_fwd[1]);
+    p_setf(p, "DLSSG.CameraFwdZ", f->cam_fwd[2]);
+    p_setf(p, "DLSSG.CameraNear", f->near_m), p_setf(p, "DLSSG.CameraFar", f->far_m);
+    p_setf(p, "DLSSG.CameraFOV", f->fov_y), p_setf(p, "DLSSG.CameraAspectRatio", f->aspect);
+    const char *cammv = cfg_get("TOTK_DLSSG_CAMMV");
+    p_setu(p, "DLSSG.CameraMotionIncluded", cammv && *cammv ? (unsigned)atoi(cammv) : 1u);
+    p_setu(p, "DLSSG.DepthInverted", (unsigned)f->inverted);
+    p_setu(p, "DLSSG.Reset", (unsigned)f->reset);
+    p_setf(p, "DLSSG.JitterOffsetX", f->jitter_x), p_setf(p, "DLSSG.JitterOffsetY", f->jitter_y);
+    const char *sep = cfg_get("TOTK_DLSSG_SEP");
+    if (sep && *sep) p_setf(p, "DLSSG.MinRelativeLinearDepthObjectSeparation", (float)atof(sep));
+    p_setf(p, "DLSSG.MvecInvalidValue", 3.0e38f);   // (no motion vector is marked invalid)
+    // A new count starts over: the frames of another count are not this frame's history.
+    if (G.count != f->count) p_setu(p, "DLSSG.Reset", 1u), G.count = f->count;
+    p_setu(p, "DLSSG.MultiFrameCount", (unsigned)f->count);
+    for (int k = 0; k < f->count; k++) {
+        NgxResourceVK ro = res_image(f->out_view[k], f->out[k], f->out_fmt, f->w, f->h, VK_IMAGE_ASPECT_COLOR_BIT, 1);
+        p_setp(p, "DLSSG.OutputInterpolated", &ro);
+        p_setu(p, "DLSSG.MultiFrameIndex", (unsigned)k + 1);
+        if (k) full_barrier(f->cb);
+        NgxResult r = N.evaluate(f->cb, G.feat, p, NULL);
+        if (!NGX_OK(r)) {
+            rt_log("dlssg: NGX evaluation %d of %d failed (%#x): frame generation off for the run", k + 1, f->count,
+                   (unsigned)r);
+            G.failed = 1, dlssg_ok = 0;
+            return 0;
+        }
+    }
+    full_barrier(f->cb);
+    return 1;
 }
 
 // More than half the scene size resolution.c set, on each side (the dynamic resolution tiers go down to 80 %). Around
@@ -2080,43 +2106,6 @@ static void fx_watch(const VkExec *ex) {
     if (geometry || (light && z->image && z->image == D.light_z)) D.fx_seen = D.fx_open = 0, D.fx_bad = 1;
 }
 
-// The pass DLSS does not upscale (the title's 1280x720 buffer) still has the scene
-// depth and camera. Record motion vectors for DLSS-G and leave the picture to the
-// game's scaler. D.done stays clear so an unresolved jitter does not stay on screen.
-static void fg_capture(VkExec *ex) {
-    const VkExecTarget *t = &D.color, *z = &D.depth;
-    uint32_t w = t->width, h = t->height;
-    unsigned o[2], s[2];
-    res_sizes(o, s);
-    if (!w || !h || !o[0] || !o[1] || !z->image) return;
-    VkCommandBuffer cb = ex->cb;
-    vk_exec_barrier(ex);
-    struct Size *e = size_for(cb, w, h, o[0], o[1], 0);
-    if (!e) return;
-    VkImageView zv = vk_exec_target_view(z->img, z->format, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_DEPTH_BIT, z->level,
-                                         z->base_layer, 1, 0);
-    float jx = D.jit_used ? D.ux : 0.0f, jy = D.jit_used ? D.uy : 0.0f;
-    // A later, smaller pass must not replace the scene capture. Its nearest
-    // downsample was handing thin blades the background sample.
-    if (D.done && D.fg_w >= w && D.fg_h >= h) return;
-    int masked = 0;
-    if (!mv_pass(ex, e, zv, jx, jy, char_bias(), &masked, 1)) {
-        VkClearColorValue zero = {{0, 0, 0, 0}};
-        VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vkCmdClearColorImage(cb, e->mv, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &all);
-        full_barrier(cb);
-    }
-    if (!fg_snapshot(cb, z->image, z->format, e->mv, w, h)) {
-        D.fg_scene_ok = 0;
-        return;
-    }
-    D.fg_scene_ok = 1;
-    D.fg_w = w;
-    D.fg_h = h;
-    D.fg_jx = jx;
-    D.fg_jy = jy;
-}
-
 int vk_dlaa_plan(const VkExec *ex, VkExecJob *j) {
     const VkExecTarget *c = &ex->color[0], *z = &ex->depth;
     if (D.fx_open && dl_active()) fx_watch(ex);
@@ -2140,7 +2129,7 @@ int vk_dlaa_plan(const VkExec *ex, VkExecJob *j) {
         return 0;
     }
     if (effects_point(ex)) {
-        D.color = *c, D.depth = D.glight_z, D.armed = 1;
+        D.color = D.lit = *c, D.depth = D.glight_z, D.armed = 1;
         D.end_fence = ex->fence, D.end_pos = ex->pos;
         __atomic_store_n(&D.ended, 1, __ATOMIC_RELEASE);
         D.done = 1, D.fx_frames++;
@@ -2179,20 +2168,9 @@ int vk_dlaa_plan(const VkExec *ex, VkExecJob *j) {
         (!D.armed || (c->width >= D.color.width && c->height >= D.color.height)) &&
         c->samples <= 1 && !c->is3d && scene_large(c)) {
         int first = !D.armed;
-        D.color = *c, D.depth = *z, D.armed = 1, D.nodepth = VK_NULL_HANDLE;
-        if (!first || !dl_active()) return 0;
+        D.color = D.lit = *c, D.depth = *z, D.armed = 1, D.nodepth = VK_NULL_HANDLE;
+        if (!first) return 0;   // with frame generation alone too, for the motion depth
         *j = (VkExecJob){.kind = VK_JOB_DLSS_MASK, .scene = *c};   // the lit scene, before the transparents (reactive mask)
-        return 1;
-    }
-    // The light target with the scene depth came after the scene was ended (a scene-size pass without depth and a bloom pass before it:
-    // the inventory's order, which the game also uses in about half the frames of the world). DLAA does not run on such a frame, but
-    // its depth and motion vectors are as good as any, and without them frame generation had nothing new to work from. Only the
-    // capture for frame generation is made, once per frame, and only while frame generation is on.
-    if (D.gbuf && D.ended && !D.armed && !D.fg_late && ex->pass_ncolor == 1 && c->image && scene_color(c->format) && z->image &&
-        z->format == VK_FORMAT_D32_SFLOAT && c->width == z->width && c->height == z->height && c->width >= DLAA_SCENE_MIN_W &&
-        c->width >= D.gbuf_w && c->samples <= 1 && !c->is3d && cfg_bool("TOTK_DLSS_FG")) {
-        D.color = *c, D.depth = *z, D.fg_late = 1;
-        *j = (VkExecJob){.kind = VK_JOB_FG_CAPTURE};
         return 1;
     }
     if (!D.armed) return 0;
@@ -2217,23 +2195,6 @@ int vk_dlaa_plan(const VkExec *ex, VkExecJob *j) {
     res_sizes(o, s);
     if (ex->pass_ncolor == 1 && c->image && !z->image && scene_color(c->format) && c->width > D.color.width &&
         c->width == o[0] && c->height == o[1] && c->samples <= 1 && !c->is3d) {
-        // Quality writes the patch page as 1280x720 so the game can scale it to a 2560x1440 scene.
-        // The title then draws that page size. Upscaling it replaces the picture with a cropped green
-        // frame. A pass near the configured scene still goes through DLSS. Native DLAA keeps the
-        // half-output pass (1920x1080 under 3840x2160), which already matches the stone wall.
-        int near_scene = s[0] < 32 || (D.color.width * 10 >= s[0] * 7 && D.color.height * 10 >= s[1] * 7);
-        int native = s[0] + 8 >= o[0] && s[1] + 8 >= o[1];
-        int half_out = native && D.color.width * 20 >= o[0] * 9 && D.color.width * 20 <= o[0] * 11 &&
-                       D.color.height * 20 >= o[1] * 9 && D.color.height * 20 <= o[1] * 11;
-        if (!near_scene && !half_out) {
-            static int logged;
-            if (!logged) {
-                logged = 1;
-                rt_log("dlaa: skip %ux%u (scene %ux%u); the game scales this pass", D.color.width, D.color.height, s[0], s[1]);
-            }
-            *j = (VkExecJob){.kind = VK_JOB_FG_CAPTURE};
-            return 1;
-        }
         D.done = 1;
         *j = (VkExecJob){.kind = VK_JOB_DLSS, .scene = *c};
         return 1;
@@ -2241,12 +2202,13 @@ int vk_dlaa_plan(const VkExec *ex, VkExecJob *j) {
     return 0;
 }
 
-// ---------------------------------------------------------------- frame generation (vk_fg.cpp), DLSS off
-// The scene is followed as for DLSS (vk_dlaa_plan: armed on the light target, ended at the bloom chain's first pass),
-// without the jitter, the reactive mask or NGX. Three points of the frame, in the sequential replay:
+// ---------------------------------------------------------------- frame generation (vk_fg.cpp)
+// Without an upscaler the scene is followed as for DLSS (vk_dlaa_plan: armed on the light target, ended at the bloom
+// chain's first pass), without the jitter, the reactive mask or NGX. Three points of the frame, in replay order:
 // 1. The scene's end (fg_motion, the VK_JOB_DLSS point): the motion vectors at the scene's size (mv_pass: the camera's
 //    reprojection, as Savage Wind's fg_mv.frag does, then the per-object pass over it unless TOTK_FG_OBJECTS=0) and
-//    the SDK's prepare, which reads them with the scene depth while that still holds the scene.
+//    the SDK's prepare, which reads them with the scene depth while that still holds the scene. With an upscaler
+//    this point is the upscaler's (evaluate, fg_prepare).
 // 2. The picture before the HUD (vk_dlaa_hud, before a draw): measured in a frame dump of 1.4.3 (PR #1089, a 1920x1080
 //    scene and output), after the bloom chain the game draws its bloom composite and FXAA into the light target with
 //    the scene depth attached; then the HUD, in passes on the light target alone without depth, with the HUD's own
@@ -2257,38 +2219,49 @@ int vk_dlaa_plan(const VkExec *ex, VkExecJob *j) {
 //    the output), before the second draw into the scaling pass's target (smaller), or, in a frame without HUD (a
 //    cutscene), before the draw into an 8-bit target of the output's size, the copy into the window texture.
 //    (The rule is PR #1089's vk_dlaa_hud_plan, by xellow78-lgtm.)
+//    With an upscaler the same rule finds the upscaled picture, as the hook comes before vk_dlaa_skip_draw: in place
+//    the upscaler wrote the light target at the scene's end; FSR skips only the FXAA there, which has the scene depth
+//    attached, and the game's tonemap after it is drawn as without an upscaler (vk_dlaa_skip_draw never skips it, #1494),
+//    so the rule stops at the same draw as without one. Scaled, the upscaler wrote the scaling pass's target as that
+//    pass began, and the scaling draw, skipped or not, is still its first.
 // 3. The submission's end after the copy into the window texture (vk_dlaa_sub_end): the optical flow and the
 //    interpolation, which read the window texture as the picture with the HUD.
+// A chunked replay (replay_workers) keeps the three in that order. Point 1 is the record planned at the scene's end
+// (VK_JOB_DLSS), made on the chunk that holds its op once the chunks before it are recorded. Point 2's rule runs in the
+// scan (vk_dlaa_hud_plan), which is ahead of that record and so takes the planned prepare for a done one; the copy is a
+// record of its own (VK_JOB_FG_HUD), made after point 1's (vk_exec.c run_job takes the records in the scan's order),
+// and it does nothing where the prepare failed. Point 3 is recorded by the submitting thread after the last chunk. The
+// rule's state (hud, hud_wait, fin, hud_t, win) is the submitting thread's alone, scan or sequential replay, so a
+// frame may mix chunked submissions and others; what a record leaves for a later point (fg_mv_ok, fg_pic's image) is
+// read only by later records and after the chunks are done.
 static void fg_motion(VkExec *ex) {
     const VkExecTarget *t = &D.color, *z = &D.depth;
     uint32_t w = t->width, h = t->height;
     VkCommandBuffer cb = ex->cb;
     uint64_t c0 = kern_now_ns();
-    D.done = 1;
+    VkExecTarget zt;
+    VkImageView zv;
+    if (!ex->chunked) D.done = 1;   // chunked, the scan set it when it planned this record
     vk_exec_barrier(ex);   // what drew the scene is done (no pass is open here)
     D.jdepth = z->image;   // the scene depth note_camera knows the scene's draws by in the next frame
     static int said;
-    if (z->level || z->base_layer || z->format != VK_FORMAT_D32_SFLOAT || z->width != w || z->height != h) {
-        if (!said) said = 1, rt_log("fg: the scene depth is not the first level and layer of a D32F image of the light "
-                                    "target's size (format %d, level %u, layer %u): no frame generation",
-                                    (int)z->format, z->level, z->base_layer);
-        return;
-    }
+    if (!fg_depth_ok(z, w, h)) return;
     struct Size *e = size_for(cb, w, h, w, h, 0);
     if (!e) {
         if (!said) said = 1, rt_log("fg: no memory for the motion image at %ux%u: no frame generation", w, h);
         return;
     }
     e->used = D.evals + 1;
-    VkImageView zv = vk_exec_target_view(z->img, z->format, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_DEPTH_BIT, z->level,
-                                         z->base_layer, 1, 0);
+    z = motion_depth(&zt, &zv);   // the depth from before the blended foliage
     unsigned o[2], sc[2];
     res_sizes(o, sc);
-    VkFgScene s = {.depth = z->image, .mv = e->mv, .w = w, .h = h, .ow = o[0], .oh = o[1]};
+    VkFgScene s = {.depth = z->image, .depth_view = zv, .mv = e->mv, .mv_view = e->mv_view, .w = w, .h = h,
+                   .ow = o[0], .oh = o[1]};
     // the camera as the snapshot holds it (rows 0-10: view, view-projection, projection), read before mv_pass keeps
     // this frame's view-projection as last frame's
     const float *cam = D.cam_addr ? (const float *)vk_usnap_bytes(D.cam_addr, 11 * 16) : NULL;
     int cut = cam ? vk_fg_camera(cam, nvn_depth_minus_w(), D.cam_dr, &s) : 1;
+    s.jit_in_cam = cam_mode();
     vk_fg_mark(cb, FG_T_MV0);
     int masked = 0, have = cam && mv_pass(ex, e, zv, 0.0f, 0.0f, 0.0f, &masked, fg_objects());
     if (!have) {   // no camera or no last frame: zero motion, and the SDK starts over
@@ -2305,60 +2278,6 @@ static void fg_motion(VkExec *ex) {
     vk_fg_cpu(kern_now_ns() - c0);
 }
 
-static int rgba8(VkFormat f) {
-    return f == VK_FORMAT_R8G8B8A8_SRGB || f == VK_FORMAT_R8G8B8A8_UNORM || f == VK_FORMAT_B8G8R8A8_SRGB ||
-           f == VK_FORMAT_B8G8R8A8_UNORM;
-}
-
-void vk_dlaa_hud(VkExec *ex) {
-    if (!D.fg_mv_ok || !D.armed || !D.ended || !D.bloom || D.fin || ex->chunked) return;
-    const VkExecTarget *c = &ex->color[0];
-    if (ex->pass_ncolor != 1 || !c->image || ex->depth.image || c->level || c->is3d || c->samples > 1) return;
-    unsigned o[2], sc[2];
-    res_sizes(o, sc);
-    if (c->width != o[0] || c->height != o[1]) return;
-    if (D.hud) {   // after the picture: the copy into the window texture
-        if (rgba8(c->format)) D.win = *c, D.fin = 1;
-        return;
-    }
-    int scaled = D.color.width < o[0];
-    const VkExecTarget *pic = scaled ? &D.hud_t : &D.color;
-    if (scene_color(c->format)) {
-        if (scaled && !D.hud_wait) {   // the scaling draw
-            D.hud_t = *c, D.hud_wait = 1;
-            return;
-        }
-        if (c->image != pic->image) return;
-    } else if (!rgba8(c->format) || (scaled && !D.hud_wait) || D.color.width > o[0]) {
-        return;
-    }
-    D.hud = 1;
-    if (rgba8(c->format)) D.win = *c, D.fin = 1;   // no HUD this frame: this draw is the copy
-    uint64_t c0 = kern_now_ns();
-    VkExecTarget p = *pic;
-    vk_exec_pass_end(ex);
-    vk_exec_barrier(ex);   // what drew the picture is done
-    vk_fg_hudless(ex->cb, p.image, p.format, p.level, p.base_layer, p.width, p.height);
-    ex->recorded += 4;
-    ex->dirty = VK_EXEC_DIRTY_ALL;
-    vk_exec_pass_begin(ex);
-    vk_fg_cpu(kern_now_ns() - c0);
-}
-
-void vk_dlaa_sub_end(VkExec *ex) {
-    if (!D.fin || D.gen || ex->chunked) return;
-    D.gen = 1;
-    uint64_t c0 = kern_now_ns();
-    vk_exec_barrier(ex);   // the window texture is drawn
-    const VkExecTarget *w = &D.win;
-    if (!w->level && !w->base_layer)
-        vk_fg_generate(ex->cb, ex->fence, __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1, w->image, w->format,
-                       w->width, w->height);
-    ex->recorded += 4;
-    vk_exec_draw_new_cb(ex);   // the SDK bound pipelines and descriptor sets of its own
-    vk_fg_cpu(kern_now_ns() - c0);
-}
-
 // The scan resolved its targets without making entries (vk_texture_revive); a record made on a chunk takes their images
 // now, as the scan's pointers may be stale by then.
 static void target_now(VkExecTarget *t) {
@@ -2366,18 +2285,120 @@ static void target_now(VkExecTarget *t) {
     if (i) t->img = i, t->image = i->image;
 }
 
+static int rgba8(VkFormat f) {
+    return f == VK_FORMAT_R8G8B8A8_SRGB || f == VK_FORMAT_R8G8B8A8_UNORM || f == VK_FORMAT_B8G8R8A8_SRGB ||
+           f == VK_FORMAT_B8G8R8A8_UNORM;
+}
+
+// Point 2's rule at a draw, in replay order: 1 when the picture before the HUD (*pic) is to be copied before it.
+// prepared: the SDK's prepare ran this frame, or a scan planned it. lit: the light target.
+static int hud_rule(const VkExec *ex, int prepared, const VkExecTarget *lit, VkExecTarget *pic) {
+    if (!prepared || !D.armed || !D.ended || !D.bloom || D.fin) return 0;
+    const VkExecTarget *c = &ex->color[0];
+    if (ex->pass_ncolor != 1 || !c->image || ex->depth.image || c->level || c->is3d || c->samples > 1) return 0;
+    unsigned o[2], sc[2];
+    res_sizes(o, sc);
+    if (c->width != o[0] || c->height != o[1]) return 0;
+    if (D.hud) {   // after the picture: the copy into the window texture
+        if (rgba8(c->format)) D.win = *c, D.fin = 1;
+        return 0;
+    }
+    // a scene of another width than the output reaches it through the game's scaling draw: a smaller one (an upscaler's
+    // or the game's own resolution), or a larger one (render_scale above 100), which that draw scales down; with
+    // "smaller" alone a larger scene never had its picture taken and frame generation made no frame (#1657)
+    int scaled = lit->width != o[0];
+    const VkExecTarget *p = scaled ? &D.hud_t : lit;
+    if (scene_color(c->format)) {
+        if (scaled && !D.hud_wait) {   // the scaling draw
+            D.hud_t = *c, D.hud_wait = 1;
+            return 0;
+        }
+        if (c->image != p->image) return 0;
+    } else if (!rgba8(c->format) || (scaled && !D.hud_wait)) {
+        return 0;
+    }
+    D.hud = 1;
+    if (rgba8(c->format)) D.win = *c, D.fin = 1;   // no HUD this frame: this draw is the copy
+    *pic = D.fg_pic = *p, D.fg_hdr = vk_hdr_active();
+    return 1;
+}
+
+static void hud_copy(VkExec *ex, const VkExecTarget *p) {
+    vk_exec_barrier(ex);   // what drew the picture is done
+    vk_fg_hudless(ex->cb, p->image, p->format, p->level, p->base_layer, p->width, p->height, D.fg_hdr);
+    ex->recorded += 4;
+}
+
+void vk_dlaa_hud(VkExec *ex) {
+    VkExecTarget p;
+    if (ex->chunked || !hud_rule(ex, D.fg_mv_ok, &D.color, &p)) return;
+    uint64_t c0 = kern_now_ns();
+    vk_exec_pass_end(ex);
+    hud_copy(ex, &p);
+    ex->dirty = VK_EXEC_DIRTY_ALL;
+    vk_exec_pass_begin(ex);
+    vk_fg_cpu(kern_now_ns() - c0);
+}
+
+int vk_dlaa_hud_plan(const VkExec *ex, VkExecJob *j) {
+    VkExecTarget p;
+    int due = hud_rule(ex, D.done, &D.lit, &p);
+    D.fin_scan |= D.fin;
+    if (due) *j = (VkExecJob){.kind = VK_JOB_FG_HUD, .scene = p};
+    return due;
+}
+
+void vk_dlaa_sub_end(VkExec *ex) {
+    if (!D.fin || D.gen) return;
+    D.gen = 1;
+    uint64_t c0 = kern_now_ns();
+    if (D.fin_scan) target_now(&D.win);
+    vk_exec_barrier(ex);   // the window texture is drawn
+    const VkExecTarget *w = &D.win;
+    if (D.fg_hdr) {   // the present will read the float picture the window texture was copied from: only that one fits
+        VkImage src = VK_NULL_HANDLE;
+        VkFormat sf = VK_FORMAT_UNDEFINED;
+        int copied = vk_hdr_copy_source(w->image, &src, &sf);
+        if (copied && src == D.fg_pic.image && sf == D.fg_pic.format) {
+            w = &D.fg_pic;
+        } else {
+            // (a window texture's first frame always lands here: vk_hdr.c tracks it from its first present)
+            static int said;
+            if (said < 4)
+                said++, rt_log("fg: HDR: the window texture's last draw %s (format %d; the HUD-less picture's is %d): "
+                                 "no frame generated for such frames", !copied ? "is not a copy of a float picture"
+                                 : "copies another float picture than the one taken before the HUD", (int)sf,
+                                 (int)D.fg_pic.format);
+            w = NULL;
+        }
+    }
+    if (w && !w->level && !w->base_layer)
+        vk_fg_generate(ex->cb, ex->fence, __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1, w->image, w->format,
+                       w->width, w->height);
+    ex->recorded += 4;
+    vk_exec_draw_new_cb(ex);   // the SDK bound pipelines and descriptor sets of its own
+    vk_fg_cpu(kern_now_ns() - c0);
+}
+
 void vk_dlaa_exec(VkExec *ex, const VkExecJob *j) {
     VkExecTarget t = j->scene;
+    if (j->kind == VK_JOB_FG_HUD) {
+        if (!D.fg_mv_ok) return;
+        uint64_t c0 = kern_now_ns();
+        target_now(&t);
+        D.fg_pic = t;   // vk_dlaa_sub_end compares the image the copy was taken from
+        hud_copy(ex, &t);
+        return vk_fg_cpu(kern_now_ns() - c0);
+    }
     if (ex->chunked) {
         target_now(&t), target_now(&D.color), target_now(&D.depth);
         if (D.ids_ok) target_now(&D.ids);
     }
-    if (j->kind == VK_JOB_FG_CAPTURE) {
-        if (ex->chunked) target_now(&D.color), target_now(&D.depth);
-        fg_capture(ex);
+    if (j->kind == VK_JOB_DLSS_MASK) {   // the motion depth, then (DLSS, FSR) the reactive mask's copy
+        depth_snapshot(ex);
+        if (dl_active()) mask_snapshot(ex, &t);
         return;
     }
-    if (j->kind == VK_JOB_DLSS_MASK) return mask_snapshot(ex, &t);
     if (!dl_active()) return fg_motion(ex);
     if (!t.tex) return evaluate(ex, NULL);
     D.up = 1;
@@ -2428,6 +2449,7 @@ static void preset_check(void) {
 
 void vk_dlaa_frame(void) {
     vk_dlaa_swap_img = NULL, vk_dlaa_swap_view = VK_NULL_HANDLE;
+    vk_bind_epoch_bump();
     dlss_mode();
     preset_check();
     // the engine is fixed for the run: D.fsr never changes while on. FSR 4 runs once AMD's libraries offered it for
@@ -2437,26 +2459,33 @@ void vk_dlaa_frame(void) {
     int ready = e == UPSCALER_FSR3 || (e == UPSCALER_FSR4 ? vk_ffx_available() : N.available);
     int on = ready && vk_upscaler_on();
     vk_fg_frame();
-    // frame generation with an upscaler is not built yet: with FSR picked it stays off (said once)
-    static int fg_said;
-    if (fsr && on && vk_fg_engine() != VK_FG_OFF && !fg_said++)
-        rt_log("fg: frame generation off while %s upscales the scene (scene_upscaler = %s)", engine_name(fsr),
-               engine_value(fsr));
-    int fg = fsr && on ? 0 : vk_fg_wanted(on && !D.failed);
-    D.bloom = D.hud = D.hud_wait = D.fin = D.gen = D.fg_mv_ok = 0;
-    D.fg_late = 0;
+    // DLSS runs beside NGX's own frame generation (frame_gen = dlssg): it takes the same depth and motion vectors at
+    // the scene's size. FSR 3's interpolation beside DLSS is not tried on a GPU yet: off there until it is.
+    int dlss = on && !fsr && !D.failed;
+    int fg = dlss && vk_fg_engine() != VK_FG_DLSSG ? 0 : vk_fg_wanted();
+    if (dlss && vk_fg_engine() == VK_FG_FSR3) {
+        static int said;
+        if (!said) said = 1, rt_log("fg: frame generation off while DLSS runs");
+    }
+    D.bloom = D.hud = D.hud_wait = D.fin = D.fin_scan = D.gen = D.fg_mv_ok = 0;
     if (on != D.on || fg != D.fg) {
         if (on != D.on)
             rt_log("dlaa: %s%s%s", on ? "on" : "off", on && fsr ? " with " : "",
                    on && fsr == UPSCALER_FSR4 ? vk_ffx_version() : on && fsr ? "FSR 3.1" : "");
-        if (fg != D.fg) rt_log("dlaa: the scene is %s for frame generation", fg ? "followed" : "no longer followed");
+        if (fg != D.fg)
+            rt_log("dlaa: the scene is %s for frame generation%s%s", fg ? "followed" : "no longer followed",
+                   fg && on && !D.failed ? ", beside " : "", fg && on && !D.failed ? engine_name(e) : "");
+        // frame generation alone goes on or off (a menu opens) while the upscaler runs on: its history and jitter stay
+        int kept = on == D.on && dl_active();
         D.on = on, D.fg = vk_dlaa_fg_on = fg, D.fsr = fsr;
-        // either way the next DLAA frame starts a new history from an unjittered frame
-        D.reset = 1, D.fg_reset = 1, D.fg_scene_ok = 0, D.cam_prev_ok = 0, D.jit_ok = D.jit_used = D.armed = D.done = D.gbuf = D.ended = D.up = 0;
-        D.fx_seen = D.fx_open = D.fx_bad = D.fx_comp = 0, D.fx_steady = 0;
-        D.nodepth = D.glight = D.light_z = VK_NULL_HANDLE;
-        D.hold = 0;
-        return;
+        if (!kept) {
+            // either way the next DLAA frame starts a new history from an unjittered frame
+            D.reset = 1, D.cam_prev_ok = 0, D.jit_ok = D.jit_used = D.armed = D.done = D.gbuf = D.ended = D.up = 0;
+            D.fx_seen = D.fx_open = D.fx_bad = D.fx_comp = 0, D.fx_steady = 0;
+            D.nodepth = D.glight = D.light_z = VK_NULL_HANDLE;
+            D.hold = 0;
+            return;
+        }
     }
     if (!track()) return;
     D.fx_on = dl_active() && cfg_bool("TOTK_DLAA_EFFECTS_AFTER");   // DLSS's point alone
@@ -2468,6 +2497,7 @@ void vk_dlaa_frame(void) {
     if (!D.done) D.jit_ok = 0;
     D.armed = D.done = D.jit_used = D.gbuf = D.ended = D.up = D.ids_ok = 0;
     D.nodepth = D.glight = D.light_z = VK_NULL_HANDLE;
+    D.zc_src = VK_NULL_HANDLE;   // the motion depth is this frame's only
     D.cam_addr = 0;
 }
 
@@ -2488,8 +2518,15 @@ void vk_dlaa_frame(void) {
 // scene: after DLSS ran, passes larger than the light target sample DLSS's output (vk_dlaa_swap_img). That draw then
 // scales an output-sized picture as if it were the scene, and the screen shows the scene's share of it, the top left,
 // stretched over the whole screen.
+// These six are 1.4.3's FXAA (agl_technique_pfx.sharcb, guest shader key ac58fc18...); translator patch 0018 (subgroup
+// ops kept in place) leaves the last two as they are, since the FXAA has no subgroup ops. 1.2.1 ships its own build
+// of that FXAA (key a3a570eb..., the same fast-reciprocal constants and 12 texture reads, without 1.4.3's sharpening
+// term), so none of them match there (#1658): its hashes with patch 0017 or later follow, then with zero_locals. Found
+// offline: the game's shader files fed to the translator as gfx_shader.c build_request does, and checked against the
+// 1.4.3 hashes above and the 1.2.1 scaling draw a player's log names (ba11c29f17450462).
 static const uint64_t FXAA_FS[] = {0xf450003ebeb3dc52ull, 0x0a12f4bc2a9a4fbeull, 0x5c43ae18948d52cbull,
-                                   0xaad42238801d31d8ull, 0xde20aef90fea4ce6ull, 0x755964e8dce7f34dull};
+                                   0xaad42238801d31d8ull, 0xde20aef90fea4ce6ull, 0x755964e8dce7f34dull,
+                                   0xba11c29f17450462ull, 0xc3c02a4760bf4aeaull};
 // The draw on the scene target with fragment shader a0fd34391f2af811 (9d065204aac9766b with patch 0017) samples the
 // scene target and writes it in place, which reads like the FXAA's first pass copying it onto itself, but on 1.4.3 it
 // is the game's tonemap: it adds the bloom (the 320x180 target) to the light target and compresses it with
@@ -2551,8 +2588,9 @@ int vk_dlaa_skip_draw(VkExec *ex, const GfxShader *fs) {
     if (fxaa && !D.up && !fsr_in_place) return 0;   // nothing to skip: no shader lookup per draw at the defaults
     if (!fs) return 0;
     // 1.2.1 scales the light target to the output with an upscaler of its own (12 texelFetch taps around the source
-    // pixel, fragment shader e6f7ae35b8479ef3 with this build's translator), not with the FXAA one, in a pass without
-    // depth. It addresses its source in the scene's pixels (constant bank 3), so DLSS's output-sized picture swapped in
+    // pixel, fragment shader e6f7ae35b8479ef3 with this build's translator) or, at a 1920x1080 scene and 2560x1440
+    // output (#1658), with its FXAA shader (ba11c29f17450462), in a pass without depth. The upscaler addresses its
+    // source in the scene's pixels (constant bank 3), so DLSS's output-sized picture swapped in
     // (tex_info) showed only its top-left part, the scene's share of the output (two thirds at DLSS quality), over
     // the whole screen (#1106). DLSS already wrote its picture into that pass's target
     // (evaluate), so on 1.2.1 a draw there that samples the light target is skipped instead; the HUD drawn later into
@@ -2585,631 +2623,5 @@ int vk_dlaa_skip_draw(VkExec *ex, const GfxShader *fs) {
         rt_log("dlaa: fxaa = 0 skips the game's FXAA (fragment shader %016llx)", (unsigned long long)h);
     }
     return !fxaa;
-}
-
-// ---------------------------------------------------------------- DLSS Frame Generation (DLSS-G, TOTK_DLSS_FG)
-static void fg_free_outputs(const VkCtx *c) {
-    for (int i = 0; i < FG_SLOTS; i++) {
-        if (FG.bb_view[i]) vkDestroyImageView(c->device, FG.bb_view[i], NULL), FG.bb_view[i] = VK_NULL_HANDLE;
-        FG.bb_img[i] = VK_NULL_HANDLE, FG.bb_fmt[i] = VK_FORMAT_UNDEFINED;
-        for (int g = 0; g < FG_MAX_GEN; g++) {
-            if (FG.out_view[i][g]) vkDestroyImageView(c->device, FG.out_view[i][g], NULL), FG.out_view[i][g] = VK_NULL_HANDLE;
-            if (FG.out[i][g]) vmaDestroyImage(c->vma, FG.out[i][g], FG.out_mem[i][g]), FG.out[i][g] = VK_NULL_HANDLE;
-        }
-    }
-}
-
-#if defined(_WIN32)
-#define DLSSG_CALL __cdecl
-#else
-#define DLSSG_CALL
-#endif
-
-static NgxResult DLSSG_CALL fg_cb_create_sync(void *cb_data, void **out_sync, void *arg3, void *arg4, void *arg5) {
-    if (!out_sync) return 0xBAD00005;
-    *out_sync = cb_data ? cb_data : (void *)&FG;
-    return 0;
-}
-
-static NgxResult DLSSG_CALL fg_cb_sync_signal(void *cb_data, void *sync_obj, uint64_t val, void *queue) {
-    const VkCtx *c = vk_ctx();
-    if (!c || !c->device) return 0;
-    VkSemaphore sem = FG.timeline_sem ? FG.timeline_sem : c->timeline;
-    if (!sem) return 0;
-    VkSemaphoreSignalInfo sig = {
-        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
-        .semaphore = sem,
-        .value = val
-    };
-    vkSignalSemaphore(c->device, &sig);
-    return 0;
-}
-
-static NgxResult DLSSG_CALL fg_cb_sync_wait(void *cb_data, void *sync_obj, uint64_t val, void *queue, uint32_t flags, uint64_t timeout_ns, void *reserved) {
-    const VkCtx *c = vk_ctx();
-    if (!c || !c->device) return 0;
-    VkSemaphore sem = FG.timeline_sem ? FG.timeline_sem : c->timeline;
-    if (!sem) return 0;
-    VkSemaphoreWaitInfo wi = {
-        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-        .semaphoreCount = 1,
-        .pSemaphores = &sem,
-        .pValues = &val
-    };
-    VkResult vr = vkWaitSemaphores(c->device, &wi, timeout_ns ? timeout_ns : UINT64_MAX);
-    return (vr == VK_SUCCESS) ? 0 : 0xBAD00002;
-}
-
-static NgxResult DLSSG_CALL fg_cb_sync_flush(void *cb_data, void *sync_obj, void *queue) {
-    const VkCtx *c = vk_ctx();
-    if (!c || !c->device) return 0;
-    VkQueue q = queue ? (VkQueue)queue : c->gfx_queue;
-    if (q) {
-        vk_queue_lock();
-        vkQueueWaitIdle(q);
-        vk_queue_unlock();
-    }
-    return 0;
-}
-
-// NGX asks for these callbacks when the feature is created; this port runs it on its own command buffer and queue, so
-// the submit and the signal-only/wait-only hooks have nothing to do.
-static NgxResult DLSSG_CALL fg_cb_queue_submit(void *cb_data, void *cmd_or_info, void *queue, void *reserved) {
-    return 0;
-}
-
-static NgxResult DLSSG_CALL fg_cb_sync_signal_only(void *cb_data) {
-    return 0;
-}
-
-static NgxResult DLSSG_CALL fg_cb_sync_wait_only(void *cb_data) {
-    return 0;
-}
-
-// Tears the feature and everything built for it down; the device must be idle (the caller waited or holds it idle).
-static void fg_destroy(const VkCtx *c) {
-    fg_free_outputs(c);
-    fg_free_snaps(c);
-    if (FG.feat && N.release) N.release(FG.feat), FG.feat = NULL;
-    if (FG.params && N.destroy_params) N.destroy_params(FG.params), FG.params = NULL;
-    for (int i = 0; i < FG_SLOTS; i++)
-        if (FG.fence[i]) vkDestroyFence(c->device, FG.fence[i], NULL), FG.fence[i] = VK_NULL_HANDLE;
-    if (FG.pool) vkDestroyCommandPool(c->device, FG.pool, NULL), FG.pool = VK_NULL_HANDLE;
-    if (FG.timeline_sem) vkDestroySemaphore(c->device, FG.timeline_sem, NULL), FG.timeline_sem = VK_NULL_HANDLE;
-    if (FG.sky_pipe) vkDestroyPipeline(c->device, FG.sky_pipe, NULL);
-    if (FG.sky_layout) vkDestroyPipelineLayout(c->device, FG.sky_layout, NULL);
-    if (FG.sky_dsl) vkDestroyDescriptorSetLayout(c->device, FG.sky_dsl, NULL);
-    if (FG.sky_samp) vkDestroySampler(c->device, FG.sky_samp, NULL);
-    memset(&FG, 0, sizeof FG);
-}
-
-void vk_dlssg_release(void) {
-    const VkCtx *c = vk_ctx();
-    if (!c || !c->device) return;
-    vk_present_drain();
-    vk_queue_lock();
-    vkDeviceWaitIdle(c->device);
-    vk_queue_unlock();
-    fg_destroy(c);
-}
-
-// gfx_present.c build_swapchain: the old swapchain's images go away, and DLSS-G keeps the previous frame's backbuffer,
-// so its feature and views must go before them. The caller is device-idle with the queue locked.
-void vk_dlssg_release_idle(void) {
-    const VkCtx *c = vk_ctx();
-    if (c && c->device) fg_destroy(c);
-}
-
-// The sky is drawn over a depth that is still the far-plane clear, so frame
-// generation warps it and the real frame puts it back. Copy the real sky onto
-// each generated image. Solids, which have written depth, stay generated.
-static int fg_sky_init(void) {
-    if (FG.sky_ok) return FG.sky_ok > 0;
-    const VkCtx *c = vk_ctx();
-    FG.sky_ok = -1;
-    VkDescriptorSetLayoutBinding b[3] = {
-        {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
-        {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
-        {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL}};
-    VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-                                           .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
-                                           .bindingCount = 3, .pBindings = b};
-    VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 12};
-    VkSamplerCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_NEAREST,
-                              .minFilter = VK_FILTER_NEAREST, .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
-                              .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                              .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                              .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
-    VkShaderModuleCreateInfo mi = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-                                   .codeSize = sizeof fg_sky_spv, .pCode = fg_sky_spv};
-    VkShaderModule m = VK_NULL_HANDLE;
-    if (vkCreateDescriptorSetLayout(c->device, &dci, NULL, &FG.sky_dsl) != VK_SUCCESS) goto fail;
-    VkPipelineLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
-                                     .pSetLayouts = &FG.sky_dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pr};
-    if (vkCreatePipelineLayout(c->device, &li, NULL, &FG.sky_layout) != VK_SUCCESS ||
-        vkCreateSampler(c->device, &si, NULL, &FG.sky_samp) != VK_SUCCESS ||
-        vkCreateShaderModule(c->device, &mi, NULL, &m) != VK_SUCCESS)
-        goto fail;
-    VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = FG.sky_layout,
-                                      .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                                                .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main"}};
-    if (vkCreateComputePipelines(c->device, VK_NULL_HANDLE, 1, &ci, NULL, &FG.sky_pipe) != VK_SUCCESS) goto fail;
-    vkDestroyShaderModule(c->device, m, NULL);
-    FG.sky_ok = 1;
-    rt_log("dlssg: sky is copied from the real frame");
-    return 1;
-fail:
-    if (m) vkDestroyShaderModule(c->device, m, NULL);
-    rt_log("dlssg: sky stamp unavailable");
-    return 0;
-}
-
-static void fg_sky_stamp(VkCommandBuffer cb, uint32_t slot, int g, uint32_t ow, uint32_t oh) {
-    if (!D.fg_depth_view || !FG.bb_view[slot] || !FG.out_view[slot][g] || !fg_sky_init()) return;
-    VkDescriptorImageInfo depth = {FG.sky_samp, D.fg_depth_view, VK_IMAGE_LAYOUT_GENERAL};
-    VkDescriptorImageInfo color = {FG.sky_samp, FG.bb_view[slot], VK_IMAGE_LAYOUT_GENERAL};
-    VkDescriptorImageInfo out = {VK_NULL_HANDLE, FG.out_view[slot][g], VK_IMAGE_LAYOUT_GENERAL};
-    VkWriteDescriptorSet wr[3] = {
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1,
-         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &depth},
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1,
-         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &color},
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1,
-         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &out}};
-    struct { uint32_t w, h; float cut; } pc = {ow, oh, 0.02f};
-    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, FG.sky_pipe);
-    vk_pipeline_push_fn()(cb, VK_PIPELINE_BIND_POINT_COMPUTE, FG.sky_layout, 0, 3, wr);
-    vkCmdPushConstants(cb, FG.sky_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
-    vkCmdDispatch(cb, (ow + 7) / 8, (oh + 7) / 8, 1);
-}
-
-// Generated frames for the fixed multiplier. 2x is 1 ... 6x is 5. Anything else stays 2x.
-static int fg_gens(void) {
-    const char *v = cfg_value("TOTK_DLSS_FG_X");
-    if (v && !strcmp(v, "3")) return 2;
-    if (v && !strcmp(v, "4")) return 3;
-    if (v && !strcmp(v, "5")) return 4;
-    if (v && !strcmp(v, "6")) return 5;
-    return 1;
-}
-
-// c4[14].y in the scene uniform block. Out of range keeps the old constant.
-static float fg_camera_far(const float *cr) {
-    float far = cr ? cr[57] : 0.0f;
-    if (!(far > 1.0f) || far > 1.0e7f) return 10000.0f;
-    return far;
-}
-
-int vk_dlssg_images_per_frame(void) { return FG.on ? fg_gens() + 1 : 1; }
-
-int vk_dlssg_evaluate(VkImage backbuffer, VkFormat fmt, uint32_t ow, uint32_t oh, VkImage *out_interps, int out_cap) {
-    if (out_cap > 0 && out_interps) out_interps[0] = VK_NULL_HANDLE;
-    if (!out_interps || out_cap < 1) return 0;
-    int want = N.fg_available && !FG.failed && cfg_bool("TOTK_DLSS_FG");
-    if (want != FG.on) {
-        rt_log("dlssg: %s", want ? "on" : "off");
-        FG.on = want;
-        FG.reset = 1;
-        FG.cam_prev_ok = 0;
-        if (!want) return 0;
-    }
-    if (!want || !backbuffer || !ow || !oh) return 0;
-    if (!D.fg_scene_ok || !D.fg_depth || !D.fg_mv || !D.fg_depth_view || !D.fg_mv_view ||
-        !D.fg_cam_ok || !D.fg_w || !D.fg_h) {
-        FG.missed_scene++;
-        if (FG.missed_scene == 1 || FG.missed_scene % 300 == 0)
-            rt_log("dlssg: no scene yet (%llu) scene=%d cam=%d depth=%p mv=%p",
-                   (unsigned long long)FG.missed_scene, D.fg_scene_ok, D.fg_cam_ok,
-                   (void *)D.fg_depth, (void *)D.fg_mv);
-        FG.reset = 1;
-        D.fg_scene_ok = 0;
-        return 0;
-    }
-    // Only a present that has a scene captured since the last evaluation is interpolated. A present without one (the
-    // game drew no scene for it) would be warped with the depth and vectors of an earlier frame, and the generated
-    // images would shift by the motion of that frame.
-    if (FG.snap_seen == FG.snap_n) {
-        FG.stale++;
-        return 0;
-    }
-    FG.snap_seen = FG.snap_n;
-    const VkCtx *c = vk_ctx();
-    if (!FG.pool) {
-        VkCommandPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-                                       .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
-                                       .queueFamilyIndex = c->gfx_family};
-        if (vkCreateCommandPool(c->device, &pci, NULL, &FG.pool) != VK_SUCCESS) {
-            rt_log("dlssg: command pool creation failed: DLSS-G off");
-            FG.failed = 1;
-            return 0;
-        }
-        VkCommandBufferAllocateInfo cai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-                                           .commandPool = FG.pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-                                           .commandBufferCount = FG_SLOTS};
-        if (vkAllocateCommandBuffers(c->device, &cai, FG.cb) != VK_SUCCESS) {
-            rt_log("dlssg: command buffer allocation failed: DLSS-G off");
-            FG.failed = 1;
-            return 0;
-        }
-        VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT};
-        for (int i = 0; i < FG_SLOTS; i++)
-            if (vkCreateFence(c->device, &fci, NULL, &FG.fence[i]) != VK_SUCCESS) {
-                FG.failed = 1;
-                return 0;
-            }
-    }
-    if (!FG.params && (!NGX_OK(N.alloc_params(&FG.params)) || !FG.params)) {
-        rt_log("dlssg: parameter allocation failed: DLSS-G off");
-        FG.failed = 1;
-        return 0;
-    }
-
-    uint32_t slot = FG.slot++ % FG_SLOTS;
-    if (vkWaitForFences(c->device, 1, &FG.fence[slot], VK_TRUE, 5000000000ull) != VK_SUCCESS) {
-        rt_log("dlssg: fence wait timed out");
-        return 0;
-    }
-    vkResetFences(c->device, 1, &FG.fence[slot]);
-    VkCommandBuffer cb = FG.cb[slot];
-    vkResetCommandBuffer(cb, 0);
-    VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-                                   .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-    vkBeginCommandBuffer(cb, &bi);
-
-    uint32_t sw = D.fg_w, sh = D.fg_h;
-    if (!sw || !sh) sw = ow, sh = oh;
-    int gens = fg_gens();
-    if (gens > out_cap) gens = out_cap;
-    if (gens > FG_MAX_GEN) gens = FG_MAX_GEN;
-    if (gens < 1) gens = 1;
-    static int logged_gens;
-    if (gens != logged_gens) {
-        logged_gens = gens;
-        rt_log("dlssg: fixed multiplier %dx", gens + 1);
-    }
-
-    if (FG.feat && (FG.ow != ow || FG.oh != oh || FG.fmt != fmt || FG.created_max < (uint32_t)gens ||
-                      FG.sw != sw || FG.sh != sh)) {   // the internal (scene) size is fixed at creation (dynamic resolution)
-        vk_present_drain();   // the present thread may still blit the images about to be freed
-        vk_queue_lock();
-        vkDeviceWaitIdle(c->device);
-        vk_queue_unlock();
-        fg_free_outputs(c);
-        N.release(FG.feat);
-        FG.feat = NULL;
-        FG.created_max = 0;
-    }
-    {
-        VkImageUsageFlags u = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                              VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-        VkImageMemoryBarrier2 ib[FG_SLOTS * FG_MAX_GEN];
-        int nb = 0;
-        for (int i = 0; i < FG_SLOTS; i++) {
-            for (int g = 0; g < gens; g++) {
-                if (FG.out[i][g]) continue;
-                if (!image2d(ow, oh, fmt, u, &FG.out[i][g], &FG.out_mem[i][g], &FG.out_view[i][g])) {
-                    rt_log("dlssg: output image (%ux%u fmt %d) creation failed: DLSS-G off", ow, oh, (int)fmt);
-                    FG.failed = 1;
-                    vkEndCommandBuffer(cb);
-                    return 0;
-                }
-                ib[nb++] = (VkImageMemoryBarrier2){.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-                                                   .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                                                   .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                                                   .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                                                   .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-                                                   .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                                                   .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = FG.out[i][g],
-                                                   .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-            }
-        }
-        if (nb) {
-            VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = (uint32_t)nb,
-                                   .pImageMemoryBarriers = ib};
-            vkCmdPipelineBarrier2(cb, &di);
-        }
-        FG.ow = ow, FG.oh = oh, FG.fmt = fmt;
-    }
-
-    NgxParam *p = FG.params;
-    if (!FG.feat) {
-        if (!FG.timeline_sem) {
-            VkSemaphoreTypeCreateInfo st = {
-                .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
-                .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
-                .initialValue = 0
-            };
-            VkSemaphoreCreateInfo si = {
-                .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
-                .pNext = &st
-            };
-            if (vkCreateSemaphore(c->device, &si, NULL, &FG.timeline_sem) != VK_SUCCESS) {
-                rt_log("dlssg: timeline semaphore creation failed");
-                FG.timeline_sem = VK_NULL_HANDLE;
-            }
-        }
-        p_setu(p, "CreationNodeMask", 1);
-        p_setu(p, "VisibilityNodeMask", 1);
-        p_setu(p, "Width", ow);
-        p_setu(p, "Height", oh);
-        p_setu(p, "DLSSG.Width", ow);
-        p_setu(p, "DLSSG.Height", oh);
-        p_seti(p, "DLSSG.SynchronousInit", 0);
-        p_setu(p, "DLSSG.InternalWidth", sw);
-        p_setu(p, "DLSSG.InternalHeight", sh);
-        p_setu(p, "DLSSG.MaxDynamicWidth", ow > sw ? ow : sw);
-        p_setu(p, "DLSSG.MaxDynamicHeight", oh > sh ? oh : sh);
-        p_setu(p, "DLSSG.BackbufferFormat", (unsigned)fmt);
-        p_setu(p, "DLSSG.MultiFrameCountMax", (unsigned)gens);
-        p_seti(p, "DLSSG.DynamicResolution", 0);
-        p_setu(p, "DLSSG.BackbufferSubrectWidth", ow);
-        p_setu(p, "DLSSG.BackbufferSubrectHeight", oh);
-        p_setu(p, "DLSSG.DepthSubrectWidth", sw);
-        p_setu(p, "DLSSG.DepthSubrectHeight", sh);
-        p_setu(p, "DLSSG.MVecsSubrectWidth", sw);
-        p_setu(p, "DLSSG.MVecsSubrectHeight", sh);
-        p_setp(p, "DLSSG.CmdQueue", NULL);
-        p_setp(p, "DLSSG.CmdAlloc", NULL);
-        p_setp(p, "DLSSG.CreateTimelineSyncObjectsCallback", (void *)fg_cb_create_sync);
-        p_setp(p, "DLSSG.CreateTimelineSyncObjectsCallbackData", (void *)&FG);
-        p_setp(p, "DLSSG.SyncSignalCallback", (void *)fg_cb_sync_signal);
-        p_setp(p, "DLSSG.SyncSignalCallbackData", (void *)&FG);
-        p_setp(p, "DLSSG.SyncWaitCallback", (void *)fg_cb_sync_wait);
-        p_setp(p, "DLSSG.SyncWaitCallbackData", (void *)&FG);
-        p_setp(p, "DLSSG.SyncFlushCallback", (void *)fg_cb_sync_flush);
-        p_setp(p, "DLSSG.SyncFlushCallbackData", (void *)&FG);
-        p_setp(p, "DLSSG.QueueSubmitCallback", (void *)fg_cb_queue_submit);
-        p_setp(p, "DLSSG.QueueSubmitCallbackData", (void *)&FG);
-        p_setp(p, "DLSSG.SyncSignalOnlyCallback", (void *)fg_cb_sync_signal_only);
-        p_setp(p, "DLSSG.SyncSignalOnlyCallbackData", (void *)&FG);
-        p_setp(p, "DLSSG.SyncWaitOnlyCallback", (void *)fg_cb_sync_wait_only);
-        p_setp(p, "DLSSG.SyncWaitOnlyCallbackData", (void *)&FG);
-        NgxResult r = N.create1 ? N.create1(c->device, cb, NGX_FEATURE_FRAMEGENERATION, p, &FG.feat)
-                                : N.create(cb, NGX_FEATURE_FRAMEGENERATION, p, &FG.feat);
-        if (!NGX_OK(r) || !FG.feat) {
-            rt_log("dlssg: feature creation at %ux%u (format %d) failed (%08x): DLSS-G off", ow, oh, (int)fmt, (unsigned)r);
-            FG.failed = 1;
-            vkEndCommandBuffer(cb);
-            return 0;
-        }
-        FG.reset = 1;
-        FG.created_max = (uint32_t)gens;
-        FG.sw = sw, FG.sh = sh;
-        FG.internal_w = sw, FG.internal_h = sh;
-        rt_log("dlssg: DLSS-G feature created at %ux%u (format %d, scene %ux%u, max generated %d)",
-               ow, oh, (int)fmt, sw, sh, gens);
-    }
-
-    if (FG.bb_img[slot] != backbuffer || FG.bb_fmt[slot] != fmt || !FG.bb_view[slot]) {
-        if (FG.bb_view[slot]) vkDestroyImageView(c->device, FG.bb_view[slot], NULL), FG.bb_view[slot] = VK_NULL_HANDLE;
-        VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = backbuffer,
-                                    .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = fmt,
-                                    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-        if (vkCreateImageView(c->device, &vi, NULL, &FG.bb_view[slot]) != VK_SUCCESS) {
-            vkEndCommandBuffer(cb);
-            return 0;
-        }
-        FG.bb_img[slot] = backbuffer, FG.bb_fmt[slot] = fmt;
-    }
-
-    // Scene-resolution depth and vectors, the same images DLSS SR samples.
-    // A nearest blit down to 1920x1080 shifted thin texels onto the background.
-    // The shader does not dilate, and it subtracts the jitter, so both flags stay off.
-    // Scale stays 1, the same MV.Scale SR uses for these pixel vectors.
-    FG.internal_w = sw;
-    FG.internal_h = sh;
-
-    NgxResourceVK r_bb = res_image(FG.bb_view[slot], backbuffer, fmt, ow, oh, VK_IMAGE_ASPECT_COLOR_BIT, 0);
-    NgxResourceVK r_out[FG_MAX_GEN];
-    NgxResourceVK r_depth = res_image(D.fg_depth_view, D.fg_depth, D.fg_depth_fmt, sw, sh, VK_IMAGE_ASPECT_DEPTH_BIT, 0);
-    NgxResourceVK r_mvec = res_image(D.fg_mv_view, D.fg_mv, VK_FORMAT_R16G16_SFLOAT, sw, sh, VK_IMAGE_ASPECT_COLOR_BIT, 0);
-
-    int reset = FG.reset || D.fg_reset;
-    // Leave fg_scene_ok set. This runs on the present thread while the next
-    // frame's DLSS evaluate may already have stored a new one.
-    FG.reset = 0, D.fg_reset = 0;
-    int is_hdr = fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || fmt == VK_FORMAT_R16G16B16A16_SFLOAT;
-
-    p_setu(p, "Width", ow);
-    p_setu(p, "Height", oh);
-    p_setu(p, "DLSSG.Width", ow);
-    p_setu(p, "DLSSG.Height", oh);
-    p_setu(p, "DLSSG.InternalWidth", FG.internal_w);
-    p_setu(p, "DLSSG.InternalHeight", FG.internal_h);
-    p_setp(p, "DLSSG.Backbuffer", &r_bb);
-    p_setp(p, "DLSSG.Depth", &r_depth);
-    p_setp(p, "DLSSG.MVecs", &r_mvec);
-    p_setp(p, "DLSSG.HUDLess", &r_bb);
-    p_setp(p, "DLSSG.UI", NULL);
-    p_setp(p, "DLSSG.CmdQueue", NULL);
-    p_setp(p, "DLSSG.CmdAlloc", NULL);
-    p_setp(p, "DLSSG.FenceEvent", NULL);
-    p_setp(p, "DLSSG.CreateTimelineSyncObjectsCallback", (void *)fg_cb_create_sync);
-    p_setp(p, "DLSSG.CreateTimelineSyncObjectsCallbackData", (void *)&FG);
-    p_setp(p, "DLSSG.SyncSignalCallback", (void *)fg_cb_sync_signal);
-    p_setp(p, "DLSSG.SyncSignalCallbackData", (void *)&FG);
-    p_setp(p, "DLSSG.SyncWaitCallback", (void *)fg_cb_sync_wait);
-    p_setp(p, "DLSSG.SyncWaitCallbackData", (void *)&FG);
-    p_setp(p, "DLSSG.SyncFlushCallback", (void *)fg_cb_sync_flush);
-    p_setp(p, "DLSSG.SyncFlushCallbackData", (void *)&FG);
-    p_setp(p, "DLSSG.QueueSubmitCallback", (void *)fg_cb_queue_submit);
-    p_setp(p, "DLSSG.QueueSubmitCallbackData", (void *)&FG);
-    p_setp(p, "DLSSG.SyncSignalOnlyCallback", (void *)fg_cb_sync_signal_only);
-    p_setp(p, "DLSSG.SyncSignalOnlyCallbackData", (void *)&FG);
-    p_setp(p, "DLSSG.SyncWaitOnlyCallback", (void *)fg_cb_sync_wait_only);
-    p_setp(p, "DLSSG.SyncWaitOnlyCallbackData", (void *)&FG);
-    p_seti(p, "DLSSG.DynamicResolution", 0);
-    p_seti(p, "DLSSG.IsRecording", 1);
-    p_seti(p, "DLSSG.EnableInterp", 1);
-    p_setu(p, "DLSSG.MultiFrameCount", (unsigned)gens);
-    p_seti(p, "DLSSG.AutomodeOverrideReset", 0);
-    p_seti(p, "DLSSG.NotRenderingGameFrames", 0);
-    p_seti(p, "DLSSG.DepthInverted", 1);
-    p_seti(p, "DLSSG.CameraMotionIncluded", 1);
-    p_seti(p, "DLSSG.ColorBuffersHDR", is_hdr);
-    p_seti(p, "DLSSG.OrthoProjection", 0);
-    p_seti(p, "DLSSG.MenuDetectionEnabled", 0);   // a still camera is not a menu: the port skips FG itself while the menu is open
-    p_seti(p, "DLSSG.InvertXAxis", 0);
-    p_seti(p, "DLSSG.InvertYAxis", 0);
-    p_setf(p, "DLSSG.JitterOffsetX", D.fg_jx);
-    p_setf(p, "DLSSG.JitterOffsetY", D.fg_jy);
-    p_setf(p, "DLSSG.MvecScaleX", 1.0f);
-    p_setf(p, "DLSSG.MvecScaleY", 1.0f);
-    p_setf(p, "DLSSG.MvecInvalidValue", 0.0f);
-    p_seti(p, "DLSSG.MvecDilated", 0);
-    p_seti(p, "DLSSG.MvecJittered", 0);
-    p_setf(p, "DLSSG.MinRelativeLinearDepthObjectSeparation", 0.001f);
-    p_seti(p, "DLSSG.is_constants_valid", 0);
-
-    // Subrect dimensions for Depth, MVecs and Backbuffer
-    p_setu(p, "DLSSG.DepthSubrectBaseX", 0);
-    p_setu(p, "DLSSG.DepthSubrectBaseY", 0);
-    p_setu(p, "DLSSG.DepthSubrectWidth", sw);
-    p_setu(p, "DLSSG.DepthSubrectHeight", sh);
-    p_setu(p, "DLSSG.MVecsSubrectBaseX", 0);
-    p_setu(p, "DLSSG.MVecsSubrectBaseY", 0);
-    p_setu(p, "DLSSG.MVecsSubrectWidth", sw);
-    p_setu(p, "DLSSG.MVecsSubrectHeight", sh);
-    p_setu(p, "DLSSG.BackbufferSubrectBaseX", 0);
-    p_setu(p, "DLSSG.BackbufferSubrectBaseY", 0);
-    p_setu(p, "DLSSG.BackbufferSubrectWidth", ow);
-    p_setu(p, "DLSSG.BackbufferSubrectHeight", oh);
-    p_setu(p, "DLSSG.HUDLessSubrectBaseX", 0);
-    p_setu(p, "DLSSG.HUDLessSubrectBaseY", 0);
-    p_setu(p, "DLSSG.HUDLessSubrectWidth", ow);
-    p_setu(p, "DLSSG.HUDLessSubrectHeight", oh);
-
-    // Camera matrices & vectors from TotK's scene camera block (rows 0-2 view, 3-6 view-projection, 7-10 projection, 11-13 inv view)
-    int cam_valid = 0;
-    if (D.fg_cam_ok) {
-        const float *cr = D.fg_cam_raw;
-        double vp[16], vp_inv[16], proj[16], proj_inv[16];
-        fg_mat4_from_rows(cr + 12, cr + 16, cr + 20, cr + 24, vp);
-        fg_mat4_from_rows(cr + 28, cr + 32, cr + 36, cr + 40, proj);
-        if (inv4(proj, proj_inv) && inv4(vp, vp_inv)) {
-            cam_valid = 1;
-            fg_mat4_to_float(proj, FG.cam_view_to_clip);
-            fg_mat4_to_float(proj_inv, FG.cam_clip_to_view);
-            double prev_vp[16];
-            if (FG.cam_prev_ok) {
-                for (int i = 0; i < 16; i++) prev_vp[i] = FG.cam_prev_vp[i];
-            } else {
-                memcpy(prev_vp, vp, sizeof vp);
-            }
-            double c2p[16], p2c[16];
-            fg_mat4_mul(prev_vp, vp_inv, c2p);
-            if (!inv4(c2p, p2c)) memcpy(p2c, c2p, sizeof p2c);
-            fg_mat4_to_float(c2p, FG.cam_clip_to_prev_clip);
-            fg_mat4_to_float(p2c, FG.cam_prev_clip_to_clip);
-            for (int i = 0; i < 16; i++) FG.cam_prev_vp[i] = (float)vp[i];
-            FG.cam_prev_ok = 1;
-            p_setp(p, "DLSSG.CameraViewToClip", FG.cam_view_to_clip);
-            p_setp(p, "DLSSG.ClipToCameraView", FG.cam_clip_to_view);
-            p_setp(p, "DLSSG.ClipToPrevClip", FG.cam_clip_to_prev_clip);
-            p_setp(p, "DLSSG.PrevClipToClip", FG.cam_prev_clip_to_clip);
-            float sx = fabsf(cr[28]), sy = fabsf(cr[33]);
-            float fov = sy > 1e-4f ? 2.0f * atanf(1.0f / sy) : 1.0f;
-            float aspect = sx > 1e-4f && sy > 1e-4f ? sy / sx : (float)ow / (float)oh;
-            p_setf(p, "DLSSG.CameraFOV", fov);
-            p_setf(p, "DLSSG.CameraAspectRatio", aspect);
-            p_setf(p, "DLSSG.CameraNear", 0.1f);
-            p_setf(p, "DLSSG.CameraFar", fg_camera_far(cr));
-            p_setf(p, "DLSSG.CameraPinholeOffsetX", 0.0f);
-            p_setf(p, "DLSSG.CameraPinholeOffsetY", 0.0f);
-            // World-space camera position from inverse view matrix (rows 11..13, column 3: cr[47], cr[51], cr[55])
-            p_setf(p, "DLSSG.CameraPosX", cr[47]);
-            p_setf(p, "DLSSG.CameraPosY", cr[51]);
-            p_setf(p, "DLSSG.CameraPosZ", cr[55]);
-            // View matrix rows 0..2: right, up, -forward
-            p_setf(p, "DLSSG.CameraRightX", cr[0]);
-            p_setf(p, "DLSSG.CameraRightY", cr[1]);
-            p_setf(p, "DLSSG.CameraRightZ", cr[2]);
-            p_setf(p, "DLSSG.CameraUpX", cr[4]);
-            p_setf(p, "DLSSG.CameraUpY", cr[5]);
-            p_setf(p, "DLSSG.CameraUpZ", cr[6]);
-            p_setf(p, "DLSSG.CameraFwdX", -cr[8]);
-            p_setf(p, "DLSSG.CameraFwdY", -cr[9]);
-            p_setf(p, "DLSSG.CameraFwdZ", -cr[10]);
-        }
-    }
-    if (!cam_valid) {
-        static const float ident[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
-        memcpy(FG.cam_view_to_clip, ident, sizeof ident);
-        memcpy(FG.cam_clip_to_view, ident, sizeof ident);
-        memcpy(FG.cam_clip_to_prev_clip, ident, sizeof ident);
-        memcpy(FG.cam_prev_clip_to_clip, ident, sizeof ident);
-        p_setp(p, "DLSSG.CameraViewToClip", FG.cam_view_to_clip);
-        p_setp(p, "DLSSG.ClipToCameraView", FG.cam_clip_to_view);
-        p_setp(p, "DLSSG.ClipToPrevClip", FG.cam_clip_to_prev_clip);
-        p_setp(p, "DLSSG.PrevClipToClip", FG.cam_prev_clip_to_clip);
-        p_setf(p, "DLSSG.CameraFOV", 1.0f);
-        p_setf(p, "DLSSG.CameraAspectRatio", (float)ow / (float)oh);
-        p_setf(p, "DLSSG.CameraNear", 0.1f);
-        p_setf(p, "DLSSG.CameraFar", 10000.0f);
-        p_setf(p, "DLSSG.CameraPinholeOffsetX", 0.0f);
-        p_setf(p, "DLSSG.CameraPinholeOffsetY", 0.0f);
-        p_setf(p, "DLSSG.CameraPosX", 0.0f);
-        p_setf(p, "DLSSG.CameraPosY", 0.0f);
-        p_setf(p, "DLSSG.CameraPosZ", 0.0f);
-        p_setf(p, "DLSSG.CameraRightX", 1.0f);
-        p_setf(p, "DLSSG.CameraRightY", 0.0f);
-        p_setf(p, "DLSSG.CameraRightZ", 0.0f);
-        p_setf(p, "DLSSG.CameraUpX", 0.0f);
-        p_setf(p, "DLSSG.CameraUpY", 1.0f);
-        p_setf(p, "DLSSG.CameraUpZ", 0.0f);
-        p_setf(p, "DLSSG.CameraFwdX", 0.0f);
-        p_setf(p, "DLSSG.CameraFwdY", 0.0f);
-        p_setf(p, "DLSSG.CameraFwdZ", 1.0f);
-    }
-
-    int produced = 0;
-    NgxResult r = 0;
-    int ready = 0;
-    for (int g = 0; g < gens; g++) {
-        r_out[g] = res_image(FG.out_view[slot][g], FG.out[slot][g], fmt, ow, oh, VK_IMAGE_ASPECT_COLOR_BIT, 1);
-        p_setp(p, "DLSSG.OutputInterpolated", &r_out[g]);
-        p_setu(p, "DLSSG.MultiFrameIndex", (unsigned)(g + 1));
-        p_seti(p, "DLSSG.Reset", g == 0 ? reset : 0);
-        r = N.evaluate(cb, FG.feat, p, NULL);
-        // Older DLSS-G libraries publish DLSSG.EvaluateIsReady; newer ones publish DLSSG.OutputDisableInterpolation
-        // instead. Take the first name that is there. This code must not write EvaluateIsReady itself: every later
-        // read then returns that value.
-        ready = 0;
-        int got_ready = p_geti(p, "DLSSG.EvaluateIsReady", &ready);
-        int disable = 0;
-        int got_disable = p_geti(p, "DLSSG.OutputDisableInterpolation", &disable);
-        if (!got_ready)
-            ready = got_disable ? disable == 0 : 1;
-        if (!NGX_OK(r) || !ready) break;
-        full_barrier(cb);
-        // fg_sky_stamp(cb, slot, g, ow, oh);   // test: sky stamp off, flicker triage
-        out_interps[produced++] = FG.out[slot][g];
-        FG.ready_count++;
-        if (g + 1 < gens) full_barrier(cb);
-    }
-    full_barrier(cb);
-    vkEndCommandBuffer(cb);
-
-    VkCommandBufferSubmitInfo cbi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cb};
-    VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1, .pCommandBufferInfos = &cbi};
-    vk_queue_lock();
-    VkResult vr = vkQueueSubmit2(c->gfx_queue, 1, &si, FG.fence[slot]);
-    vk_queue_unlock();
-    if (vr != VK_SUCCESS) {
-        vk_device_fault_report(vr);
-        rt_log("dlssg: vkQueueSubmit2 failed (%d)", (int)vr);
-        return 0;
-    }
-    if (!produced && !NGX_OK(r)) {
-        static int err_count = 0;
-        if (err_count++ < 8) rt_log("dlssg: EvaluateFeature returned %08x (ready=%d)", (unsigned)r, ready);
-        return 0;
-    }
-    FG.evals++;
-    if (FG.evals == 1 || FG.evals == 120 || FG.evals % 1800 == 0)
-        rt_log("dlssg: %llu evaluations, %llu interpolated frames ready (%ux%u, scene %ux%u, %llu missed scene, %llu presents without a new scene, x%d)",
-               (unsigned long long)FG.evals, (unsigned long long)FG.ready_count, ow, oh, sw, sh,
-               (unsigned long long)FG.missed_scene, (unsigned long long)FG.stale, gens + 1);
-    return produced;
 }
 

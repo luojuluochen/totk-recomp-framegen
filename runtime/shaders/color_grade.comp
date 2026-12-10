@@ -1,7 +1,8 @@
 #version 450
 // Colour adjustment on the present (runtime/vk_color.c): the game's picture, crop rectangle at offset, into an RGBA16F
-// image the FSR 1 pass or the blit then scales to the window. Brightness, contrast around mid-grey, saturation against
-// Rec. 709 luma, then a power curve: the order and ranges of STS78721's colour profiles (issue #136).
+// image the FSR 1 pass or the blit then scales to the window. Brightness, contrast around mid-grey, a haze veil
+// (a lifted black), saturation against Rec. 709 luma, a green/magenta tint, then a power curve: the order and ranges
+// of STS78721's colour profiles (issue #136), the haze and tint from totk-recomp-framegen.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform sampler2D src;
 layout(binding = 1, rgba16f) uniform writeonly image2D dst;

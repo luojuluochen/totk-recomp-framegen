@@ -192,6 +192,7 @@ static int g_failed_flag() { return g_failed.load(std::memory_order_relaxed); }
 static int g_vk_ok;               // back end initialised for g_vk_fmt
 static VkFormat g_vk_fmt;
 static float g_font_scale;        // the scale of the uploaded font atlas; 0 when none is uploaded
+static char g_font_lang[16];      // the menu language whose system font the atlas merged first (menu_text_lang)
 static float g_style_scale;       // the scale the style was last sized for
 static ImGuiStyle g_base_style;   // the menu's style at 1080 lines
 static uint64_t g_last_ns;
@@ -264,7 +265,7 @@ static int vk_up(const MenuTarget *t) {
     ii.Queue = t->queue;
     ii.DescriptorPoolSize = 16;
     ii.MinImageCount = 2;
-    ii.ImageCount = 8;   // vertex buffers rotate per recorded frame: more than gfx_present.c's 4 frames in flight
+    ii.ImageCount = 4;   // vertex buffers rotate per recorded frame: more than gfx_present.c's 2 frames in flight
     ii.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
     ii.UseDynamicRendering = true;
     g_vk_fmt = t->format;
@@ -335,13 +336,30 @@ static int fonts_up(float scale) {
     enum { N = sizeof kCjk / sizeof *kCjk };
     ImFontAtlas *fa = ImGui::GetIO().Fonts;
     fa->Clear();
+    // A whole pixel size. stb_truetype lays a glyph out at the size it is handed, and 26 * (1440 / 1080) = 34.67 puts
+    // every horizontal stem on a 0.67 pixel edge, which draws as a thin, washed-out line: on a 1440-line window with a
+    // 125% display (the usual 2K desktop) the whole menu reads light and fuzzy. Rounded, the stems keep their weight
+    // and every row gets the same line height. Oversampling stays on automatic (2 across under 36 px, 1 above), as it
+    // was.
+    const float px = floorf(26.0f * scale + 0.5f);
     ImFontConfig fc;
     fc.FontDataOwnedByAtlas = false;
-    fa->AddFontFromMemoryTTF((void *)roboto_ttf, (int)sizeof roboto_ttf, 26.0f * scale, &fc, kRanges);
+    fa->AddFontFromMemoryTTF((void *)roboto_ttf, (int)sizeof roboto_ttf, px, &fc, kRanges);
     uint8_t *data[N] = {};
     ImVector<ImWchar> ranges[N];
+    // The menu's own language first: Dear ImGui keeps the glyph that reached the atlas first ("Don't overwrite existing
+    // glyphs", imgui_draw.cpp). Japanese merged first drew every code point the Japanese and the Simplified Chinese
+    // fonts share (直, 者, 每, 骨 ...) in its Japanese shape in a Simplified Chinese menu.
+    const char *lang = menu_text_lang();
+    int order[N];
+    int n = 0;
+    for (int i = 0; i < N; i++)
+        if (!strcmp(kCjk[i].lang, lang)) order[n++] = i;
+    for (int i = 0; i < N; i++)
+        if (strcmp(kCjk[i].lang, lang)) order[n++] = i;
     int merged = 0;
-    for (int i = 0; i < N; i++) {
+    for (int pos = 0; pos < N; pos++) {
+        const int i = order[pos];
         char path[512];
         uint64_t size = 0;
         if (!plat_font_path(kCjk[i].lang, path, sizeof path) || !(data[i] = plat_file_read(path, &size))) continue;
@@ -369,16 +387,19 @@ static int fonts_up(float scale) {
         ImFontConfig mc;
         mc.MergeMode = true;
         mc.FontDataOwnedByAtlas = false;
-        fa->AddFontFromMemoryTTF(data[i], (int)size, 26.0f * scale, &mc, ranges[i].Data);
+        fa->AddFontFromMemoryTTF(data[i], (int)size, px, &mc, ranges[i].Data);
     }
     vk_queue_lock();   // the upload submits on the queue and waits for it
     int ok = ImGui_ImplVulkan_CreateFontsTexture();
     vk_queue_unlock();
+    const int tex_w = fa->TexWidth, tex_h = fa->TexHeight;
     fa->ClearInputData();   // the glyphs are in the texture: the font files and the pixels are not needed again
     fa->ClearTexData();
     for (uint8_t *d : data) free(d);
-    rt_log("menu: font atlas at %.1f px, language names from %d of %d system fonts", 26.0f * scale, merged, (int)N);
+    rt_log("menu: font atlas at %.1f px (26 x %.3f), texture %dx%d, menu language %s first, language names from %d of "
+           "%d system fonts", px, scale, tex_w, tex_h, lang, merged, (int)N);
     g_font_scale = ok ? scale : 0;
+    snprintf(g_font_lang, sizeof g_font_lang, "%s", lang);   // a catalog code, "zh-Hans" the longest
     return ok;
 }
 
@@ -657,17 +678,10 @@ static const char *row_scene_upscaler(void) {
     return cfg_scene_upscaler();
 }
 
+// A slider rather than a few steps: the scene's size is the trade between video memory and the frame rate, and the
+// step that fits changes with the output resolution, the texture pack and the card. 83 % is the game's own 5/6.
 static void row_render_scale(void) {
-    static const char *const vals[] = {"game", "50", "67", "75", "100", "125", "150", "200"};
-    enum { N = sizeof vals / sizeof *vals };
-    char shown[N][32];
-    const char *names[N];
-    names[0] = menu_text(UI_MENU_RENDER_SCALE_GAME);
-    for (int i = 1; i < N; i++) {
-        snprintf(shown[i], sizeof shown[i], "%s %%", vals[i]);
-        names[i] = shown[i];
-    }
-    opt_choice_list("TOTK_RENDER_SCALE", UI_MENU_RENDER_SCALE, vals, names, N, UI_MENU_RENDER_SCALE_DESC);
+    opt_slider("TOTK_RENDER_SCALE", UI_MENU_RENDER_SCALE, 25, 200, UI_MENU_RENDER_SCALE_DESC, 1, "%.0f %%");
 }
 
 static void row_shadow_res(void) {
@@ -691,17 +705,17 @@ static void row_shadow_range(void) {
     opt_choice_list("TOTK_SHADOW_RANGE", UI_MENU_SHADOW_RANGE, vals, names, 4, UI_MENU_SHADOW_RANGE_DESC);
 }
 
-static void row_sssr(void) {
-    static const char *const vals[] = {"0", "50", "100", "150", "200"};
-    const char *names[] = {menu_text(UI_MENU_OFF), "50 %", "100 %", "150 %", "200 %"};
-    opt_choice_list("TOTK_SSSR", UI_MENU_SSSR, vals, names, 5, UI_MENU_SSSR_DESC);
-}
-
 static void row_grass_range(void) {
     static const char *const vals[] = {"50", "100", "150", "200", "300", "400"};
     static const char *const names[] = {"31 m (0.5x)", "62 m (1x)",  "94 m (1.5x)",
                                         "125 m (2x)",  "188 m (3x)", "250 m (4x)"};
     opt_choice_list("TOTK_GRASS_RANGE", UI_MENU_GRASS_RANGE, vals, names, 6, UI_MENU_GRASS_RANGE_DESC);
+}
+
+static void row_sssr(void) {
+    static const char *const vals[] = {"0", "50", "100", "150", "200"};
+    const char *names[] = {menu_text(UI_MENU_OFF), "50 %", "100 %", "150 %", "200 %"};
+    opt_choice_list("TOTK_SSSR", UI_MENU_SSSR, vals, names, 5, UI_MENU_SSSR_DESC);
 }
 
 static void row_gpu(void) {
@@ -860,10 +874,6 @@ static void tab_screen(float scale) {
         opt_choice("TOTK_DLSS_CHAR_MASK", UI_MENU_DLSS_CHARS, chars, 4, UI_MENU_DLSS_CHARS_DESC);
         opt_toggle("TOTK_DLSS_FIXED_EXPOSURE", UI_MENU_DLSS_FIXED_EXPOSURE, UI_MENU_DLSS_FIXED_EXPOSURE_DESC);
         opt_toggle("TOTK_DLAA_EFFECTS_AFTER", UI_MENU_DLAA_EFFECTS_AFTER, UI_MENU_DLAA_EFFECTS_AFTER_DESC);
-        opt_toggle("TOTK_DLSS_FG", UI_MENU_DLSS_FG, UI_MENU_DLSS_FG_DESC);
-        static const char *const fgx[] = {"2", "3", "4", "5", "6"};
-        static const char *const fgx_names[] = {"2x", "3x", "4x", "5x", "6x"};
-        opt_choice_list("TOTK_DLSS_FG_X", UI_MENU_DLSS_FG_X, fgx, fgx_names, 5, UI_MENU_DLSS_FG_X_DESC);
     }
     static const UiTextId reflex[] = {UI_MENU_REFLEX_OFF, UI_MENU_REFLEX_AUTO, UI_MENU_REFLEX_ON, UI_MENU_REFLEX_BOOST};
     opt_choice("TOTK_REFLEX", UI_MENU_REFLEX, reflex, 4, UI_MENU_REFLEX_DESC);
@@ -894,8 +904,12 @@ static void row_play_time(void) {
 static void tab_game(float scale) {
     opt_begin("##game", scale);
     row_fps_limit();
-    static const UiTextId frame_gen[] = {UI_MENU_FRAME_GEN_OFF, UI_MENU_FRAME_GEN_FSR3};
-    opt_choice("TOTK_FRAME_GEN", UI_MENU_FRAME_GEN, frame_gen, 2, UI_MENU_FRAME_GEN_DESC);
+    static const UiTextId frame_gen[] = {UI_MENU_FRAME_GEN_OFF, UI_MENU_FRAME_GEN_FSR3, UI_MENU_FRAME_GEN_DLSSG};
+    opt_choice("TOTK_FRAME_GEN", UI_MENU_FRAME_GEN, frame_gen, 3, UI_MENU_FRAME_GEN_DESC);
+    if (!strcmp(cfg_value("TOTK_FRAME_GEN"), "dlssg")) {
+        static const UiTextId mult[] = {UI_MENU_FRAME_GEN_2X, UI_MENU_FRAME_GEN_3X, UI_MENU_FRAME_GEN_4X};
+        opt_choice("TOTK_FG_MULT", UI_MENU_FRAME_GEN_MULT, mult, 3, UI_MENU_FRAME_GEN_MULT_DESC);
+    }
     opt_toggle("TOTK_FRAME_QUEUE", UI_MENU_FRAME_QUEUE, UI_MENU_FRAME_QUEUE_DESC);
     row_game_lang();
     static const UiTextId mode[] = {UI_MENU_MODE_DOCKED, UI_MENU_MODE_HANDHELD};
@@ -1266,10 +1280,14 @@ static bool validation_layer_present(void) {
 
 // Every setting the menu shows back to its default (the environment's keys stay), written to totk.ini.
 static void reset_all(void) {
-    const char *keys[256];   // above the number of rows in cfg.c metas (128 on 2026-11-11)
+    const char *keys[256 + ACTION_COUNT];   // room for cfg.c metas and the Controls tab's bindings
+    char bindings[ACTION_COUNT][BINDS_KEY_LEN];
+    const char *bind_keys[ACTION_COUNT];
     int n = 0;
     for (const CfgMeta *m; n < 256 && (m = cfg_meta_at(n)); n++) keys[n] = m->key;
     if (cfg_meta_at(n)) rt_log("menu: reset covers the first %d settings only; raise keys[] in reset_all", n);
+    binds_setting_keys(bindings, bind_keys);
+    for (int a = 0; a < ACTION_COUNT; a++) keys[n++] = bind_keys[a];
     int done = cfg_reset(keys, n);
     opt_save_soon();
     rt_log("menu: reset %d settings to their defaults", done);
@@ -1713,7 +1731,7 @@ static void perf_tick(uint64_t now, const MenuTarget *t) {
         g_perf_mode = m;
     }
     if (g_perf_mode) shown_tick(now);
-    if (!g_perf_mode) return;   // the fps line is kept in full mode too: the panel shows it above its tables
+    if (g_perf_mode != 1) return;
     uint64_t d = now - g_perf_last_ns;
     if (!g_perf_last_ns || d > 2000000000ull) {   // first frame, or a stall the window should not average in
         g_perf_win_ns = g_perf_max_ns = 0;
@@ -1864,7 +1882,6 @@ static void perf_full_draw(const MenuTarget *t, float scale) {
         snprintf(ver, sizeof ver, ver_fmt, rt_port_version, game);
     }
     ImGui::TextDisabled("%s", ver);
-    if (g_perf_text[0]) ImGui::TextUnformatted(g_perf_text);   // the fps overlay's line: drawn, and the pictures shown with frame generation
     if (ImGui::BeginTable("##perft", 4, ImGuiTableFlags_SizingFixedFit)) {
         static const UiTextId labels[] = {UI_MENU_OV_GPU, UI_MENU_OV_VRAM, UI_MENU_OV_CPU, UI_MENU_OV_RAM,
                                           UI_MENU_OV_FPS_LABEL, UI_MENU_OV_FRAME_LABEL};
@@ -2011,7 +2028,10 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
     float scale = menu_scale(t->height);
     // Check if amiibo page requested font rebuild (e.g., after refreshing directory with new files)
     bool amiibo_rebuild = amiibo_check_font_rebuild();
-    if (!vk_up(t) || (g_font_scale != scale && !fonts_up(scale)) || (amiibo_rebuild && !fonts_up(scale))) {
+    // The atlas also follows the menu language: fonts_up merges that language's system font first, so its glyphs win
+    // on the code points two fonts share. A string compare per menu frame; the game's frame path never gets here.
+    bool font_stale = g_font_scale != scale || strcmp(g_font_lang, menu_text_lang()) != 0;
+    if (!vk_up(t) || ((font_stale || amiibo_rebuild) && !fonts_up(scale))) {
         rt_log("menu: Dear ImGui Vulkan back end set-up failed; the menu stays closed");
         g_failed.store(1);
         set_open(0);

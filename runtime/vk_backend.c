@@ -11,15 +11,16 @@
 // the frame's display time from the pacer (nvn_api_obj.c), so present-to-present intervals stay even whatever the
 // replay took. The blit is already on the queue, so the wait blocks no submission.
 //
-// Frame generation (vk_fg.cpp, frame_gen = fsr3): a frame that comes with a generated picture (the one between the
-// last frame and this) is presented as a pair, both blits submitted at once (present_pair). The display shows a
-// picture when the GPU has drawn it, not when the CPU hands it over, and both pictures of a pair are drawn within a
-// millisecond of each other: spaced by the CPU clock alone they went on screen together and then left a gap (Savage
-// Wind on FIFO and G-SYNC). So each present waits on the timeline until the GPU is done: the generated picture once
-// the frame is drawn (and not before the pacer's display time), the game's half the smoothed interval between
-// generated pictures after it, as AMD's frame interpolation swapchain and Savage Wind's present_wait_turn do. The game
-// draws at half the frame limit meanwhile (frame_rate.c frame_step_cap_ns, gfx_frame_gen_live). The spacing is ported
-// from Savage Wind (https://github.com/Revivedx/SavageWindRecomp @ bf6146c14c37fee8781a601e5a544b93dff6d75e, MIT,
+// Frame generation (vk_fg.cpp, frame_gen = fsr3 or dlssg): a frame that comes with generated pictures (the ones
+// between the last frame and this) is presented as a group, all its blits submitted at once (present_group; FSR 3
+// makes one picture, DLSS up to three). The display shows a picture when the GPU has drawn it, not when the CPU hands
+// it over, and the pictures of a group are drawn within a millisecond of each other: spaced by the CPU clock alone
+// they went on screen together and then left a gap (Savage Wind on FIFO and G-SYNC). So each present waits on the
+// timeline until the GPU is done: the generated pictures once the frame is drawn (and not before the pacer's display
+// time), the game's one share of the smoothed interval between generated groups after them, as AMD's frame
+// interpolation swapchain and Savage Wind's present_wait_turn do. The game draws at its share of the frame limit
+// meanwhile (frame_rate.c frame_step_cap_ns, gfx_frame_gen_live, gfx_frame_gen_factor). The spacing is ported from
+// Savage Wind (https://github.com/Revivedx/SavageWindRecomp @ bf6146c14c37fee8781a601e5a544b93dff6d75e, MIT,
 // Copyright (c) 2026 Revivedx and the Savage Wind Recomp contributors, Copyright (c) 2026 Peiikai),
 // runtime/nvn/vulkan/device.c present_wait_turn.
 //
@@ -48,18 +49,12 @@
 #include "vk.h"
 #include "vk_exec.h"
 #include "platform/platform.h"
-#include "ui/menu.h"
 #include "vk_dlaa.h"
 #include "vk_fg.h"
 
 #define WEAK __attribute__((weak))
 
-typedef struct {
-    VkImage image, gen, interp[VK_DLSSG_MAX_GEN];
-    VkFormat format;
-    int w, h, has_crop, crop[4], interp_n;
-    uint64_t frame, at, queued, value, pid;   // pid: the frame's present ID (vk_reflex_frame); gen: its generated picture (vk_fg_present_gen)
-} PresentJob;
+typedef struct { VkImage image, gen[3]; VkFormat format, gen_format; int ngen; int w, h, has_crop, crop[4]; uint64_t frame, at, queued, value, pid; } PresentJob;   // pid: the frame's present ID (vk_reflex_frame); gen: its generated pictures, in the order they go on screen (vk_fg_present_gens)
 
 static PlatMutex pl = PLAT_MUTEX_INIT;
 static PlatCond pcv = PLAT_COND_INIT;   // job queued, job taken, job submitted
@@ -76,7 +71,7 @@ static void wait_until(uint64_t at) {
 // ---- Frame generation's presents (present thread only)
 static volatile int32_t fg_live;   // the last frame went out with a generated picture before it (gfx_frame_gen_live)
 int gfx_frame_gen_live(void) { return __atomic_load_n(&fg_live, __ATOMIC_RELAXED); }
-int gfx_frame_gen_images(void) { return vk_dlssg_images_per_frame(); }   // the configured multiplier while DLSS-G is on
+int gfx_frame_gen_factor(void) { return vk_fg_output_factor(); }
 
 // Present intervals in the world while frame generation is on, logged every FS_EVERY presents and over the run: all of them, from
 // a generated picture to the game's frame after it, and from the game's frame to the next generated picture.
@@ -84,7 +79,7 @@ int gfx_frame_gen_images(void) { return vk_dlssg_images_per_frame(); }   // the 
 #define FS_BINS 2000
 #define FS_BIN_MS 0.05
 #define FS_EVERY 2400
-enum { FS_ALL, FS_GEN_REAL, FS_REAL_GEN, FS_N };
+enum { FS_ALL, FS_GEN_REAL, FS_REAL_GEN, FS_GEN, FS_N };   // FS_GEN: a generated picture after another one
 typedef struct {
     uint32_t hist[FS_N][FS_BINS];
     double sum[FS_N], sq[FS_N];
@@ -158,28 +153,42 @@ static void gpu_wait(uint64_t value) {
     vkWaitSemaphores(c->device, &wi, 1000000000ull);   // (drawn; a second at most)
 }
 
-// The pair's two presents (both blits submitted): the generated picture once the GPU has drawn the frame (gpu: its
-// last submission's value) and the pacer's time has come, the game's frame once its blit is drawn (f) and half the
-// smoothed interval between generated pictures has passed.
-static void present_pair(const PresentJob *j, uint64_t gpu, uint64_t f) {
+// The group's presents (all its blits submitted): the generated pictures once the GPU has drawn the frame (gpu: its
+// last submission's value) and the pacer's time has come, each a share of the interval between generated groups
+// later, then the game's frame once its blit is drawn (f) and one share after the last generated picture.
+static void present_group(const PresentJob *j, uint64_t gpu, uint64_t f) {
     uint64_t t0 = kern_now_ns();
     gpu_wait(gpu);
     uint64_t t1 = kern_now_ns();
-    wait_until(j->at);
     uint64_t now = kern_now_ns();
     double dt = fs_last_gen ? (double)(now - fs_last_gen) : 0;
     if (dt > 0 && dt < 1e8) fs_iv = fs_iv > 0 ? fs_iv + (dt - fs_iv) * 0.1 : dt;
     fs_last_gen = now;
-    fs_present(now, FS_REAL_GEN);
-    vk_present_flip();
+    // As Savage Wind's present_wait_turn: the first generated picture goes as soon as the GPU has drawn the frame,
+    // and every later picture (the other generated ones, then the game's frame) waits for its share of the measured
+    // group interval, pos / (count + 1). The group starts when the GPU is done, not at the pacer's display slot: the
+    // slot can be earlier or later than the drawn frame, and spacing from it left a gap after the game's frame.
+    int n = j->ngen > 0 ? j->ngen : 1;
+    uint64_t base = now;
+    double step = fs_iv > 0 ? fs_iv / (double)(n + 1) : 0;
+    uint64_t late = 0;
+    for (int k = 0; k < j->ngen; k++) {
+        uint64_t at = base + (uint64_t)(step * k);
+        if (step > 0) wait_until(at);
+        uint64_t t = kern_now_ns();
+        fs_present(t, k ? FS_GEN : FS_REAL_GEN);
+        vk_present_flip();
+        if (step > 0 && t > at) late += t - at;
+    }
     gpu_wait(f);
-    uint64_t at = now + (uint64_t)(fs_iv / 2);
-    if (fs_iv > 0) wait_until(at);
+    uint64_t at = base + (uint64_t)(step * j->ngen);
+    if (step > 0) wait_until(at);
     uint64_t t2 = kern_now_ns();
     fs_present(t2, FS_GEN_REAL);
     vk_present_flip();
     fs_win.gpu_wait += (t1 - t0) / 1e6, fs_run.gpu_wait += (t1 - t0) / 1e6;
-    if (fs_iv > 0 && t2 > at) fs_win.late += (t2 - at) / 1e6, fs_run.late += (t2 - at) / 1e6;
+    fs_win.late += (double)late / 1e6, fs_run.late += (double)late / 1e6;
+    if (step > 0 && t2 > at) fs_win.late += (t2 - at) / 1e6, fs_run.late += (t2 - at) / 1e6;
 }
 
 static void present_main(void *arg) {
@@ -194,24 +203,17 @@ static void present_main(void *arg) {
         busy = 1;
         plat_cond_broadcast(&pcv);
         plat_mutex_unlock(&pl);
-        if (j.interp_n > 0) {
-            uint64_t span = last && j.at > last ? j.at - last : 0;
-            for (int i = 0; i < j.interp_n; i++) {
-                if (!j.interp[i]) continue;
-                // 2x lands on the old midpoint. 3x and 4x split the same interval.
-                uint64_t at = span ? last + span * (uint64_t)(i + 1) / (uint64_t)(j.interp_n + 1) : 0;
-                vk_present_blit(j.interp[i], VK_IMAGE_LAYOUT_GENERAL, j.format, j.w, j.h, j.has_crop ? j.crop : NULL);
-                if (at) wait_until(at);
-                vk_present_flip();
-            }
-        }
         if (flight_on) vk_thumbs_frame(j.frame);
         vk_reflex_present_frame(j.pid);   // the present of this blit, and the submission after it, are the frame's
         vk_reflex_submit_frame(j.pid);
         // the frame's last submission, its interpolation included: no submission goes out while busy
-        uint64_t drawn = j.gen ? vk_sync_issued() : 0;
-        int pair = j.gen && vk_present_blit_pair(j.gen, j.image, j.format, j.w, j.h, j.has_crop ? j.crop : NULL);
-        if (!j.gen) vk_present_blit(j.image, VK_IMAGE_LAYOUT_GENERAL, j.format, j.w, j.h, j.has_crop ? j.crop : NULL);
+        uint64_t drawn = j.ngen ? vk_sync_issued() : 0;
+        int group = 0;
+        if (j.ngen)
+            group = vk_present_blit_group(j.gen, j.ngen, j.gen_format, j.image, j.format, j.w, j.h,
+                                          j.has_crop ? j.crop : NULL);
+        else
+            vk_present_blit(j.image, VK_IMAGE_LAYOUT_GENERAL, j.format, j.w, j.h, j.has_crop ? j.crop : NULL);
         uint64_t f = vk_sync_submit(NULL, 0);   // a timeline value after the blit: deferred destruction waits for the blit too
         if (j.value && f != j.value)
             rt_fatal("vk: the present of frame %llu signalled %llu, queued as %llu", (unsigned long long)j.frame,
@@ -221,15 +223,16 @@ static void present_main(void *arg) {
         plat_cond_broadcast(&pcv);
         plat_mutex_unlock(&pl);
         uint64_t t0 = kern_now_ns();
-        if (pair) {
-            present_pair(&j, drawn, f);
-        } else {
+        if (group > 0) {
+            present_group(&j, drawn, f);
+        } else if (!j.ngen) {
             wait_until(j.at);
             fs_last_gen = 0;   // (the next generated picture starts the spacing anew)
             fs_present(kern_now_ns(), FS_ALL);
         }
+        // (frame generation's group was presented by present_group, or the fallback presented the game's frame alone)
         uint64_t t1 = kern_now_ns();
-        if (!pair) vk_present_flip();
+        if (!group && !j.ngen) vk_present_flip();
         // TOTK_TRACE=present: one line per present: the host present's interval, the interval of the game's present
         // calls (when the host present went out before back-edge pacing), the wait and how far past its target it went
         if (rt_trace & RT_TRACE_PRESENT)
@@ -259,14 +262,15 @@ static void present_image(const tex_t *t, const int crop[4], uint64_t at_ns, uin
                           uint64_t value, uint64_t pid) {
     static volatile int32_t n_skipped;
     vk_exec_frame_log(t, frame);
+    vk_dlaa_frame();
     vk_mvsurvey_frame();
     vk_mvprev_frame();
     vk_mem_census(frame);
+    if (frame % 1800 == 0) vk_waits_log(frame, 0);
     if (vk_dump_armed) vk_dump_present(frame);
     __atomic_store_n(&gfx_counters.validation_errors, (uint64_t)vk_validation_errors_total(), __ATOMIC_RELAXED);
     const VkTexImage *img = vk_texture_get(t);
     if (!img || !(img->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) {
-        vk_dlaa_frame();
         if (plat_inc32(&n_skipped) <= 8)
             rt_log("vk: present of texture %p (format %#x) skipped: no colour image", (const void *)t, t ? t->d.format : 0);
         if (value) {   // the queued value is still signalled, in order
@@ -280,17 +284,14 @@ static void present_image(const tex_t *t, const int crop[4], uint64_t at_ns, uin
                     .at = at_ns, .queued = queued, .value = value, .pid = pid};
     vk_hdr_present_source(img, &j.image, &j.format);   // TOTK_HDR: the float picture the game copied into it, same size
     vk_fg_present_swap(&j.image, &j.format);   // TOTK_FG_TEST (frame generation checks): another picture in its place
-    j.gen = vk_fg_present_gen(j.image);
-    if (__atomic_load_n(&fg_live, __ATOMIC_RELAXED) != (j.gen != VK_NULL_HANDLE))
-        __atomic_store_n(&fg_live, j.gen != VK_NULL_HANDLE, __ATOMIC_RELAXED);
+    vk_fg_present_gens(j.image, j.gen, &j.gen_format, &j.ngen);
+    if (__atomic_load_n(&fg_live, __ATOMIC_RELAXED) != (j.ngen != 0))
+        __atomic_store_n(&fg_live, j.ngen != 0, __ATOMIC_RELAXED);
     if (crop) {
         j.has_crop = 1;
         for (int i = 0; i < 4; i++) j.crop[i] = crop[i];
     }
     vk_upload_flush(0);   // an upload vk_texture_get just recorded goes before the blit
-    if (!menu_is_open())
-        j.interp_n = vk_dlssg_evaluate(j.image, j.format, (uint32_t)j.w, (uint32_t)j.h, j.interp, VK_DLSSG_MAX_GEN);
-    vk_dlaa_frame();
     plat_mutex_lock(&pl);
     if (!present_thread) {
         if (!plat_thread_spawn(present_main, NULL, "vk present", 0)) rt_fatal("vk: cannot start the present thread");
@@ -488,8 +489,10 @@ static void replay_main(void *arg) {
         plat_mutex_lock(&rl);
         if (it.kind == RI_SUBMIT || it.kind == RI_PRESENT) r_value_done = it.value;
         if (it.kind == RI_SUBMIT) r_submit_done = it.submit_no;
-        else if (it.kind == RI_PRESENT || it.kind == RI_RELEASE) r_presents_done++;
-        else pending_remove_locked(it.pend);
+        // Only presents count toward the frame bound: a texture release is queued without counting as a present, so
+        // counting it here would let the game run one more frame ahead of the replay for every release.
+        else if (it.kind == RI_PRESENT) r_presents_done++;
+        else if (it.kind != RI_RELEASE) pending_remove_locked(it.pend);
         r_busy = 0;
         plat_cond_broadcast(&rcv);
     }
@@ -596,9 +599,13 @@ void gfx_exit_log(void) {
     if (!plat_xchg32(&fs_done, 1)) fs_log(&fs_run, "over the run");
     vk_texture_eager_log();
     vk_mem_shadow_read_log();
+    vk_mem_verify_log();
+    vk_waits_log(__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), 1);
     vk_ahead_log_final();
     vk_ahead_log_guards();
     vk_counter_log();
+    vk_drawplan_check_log();
+    vk_usnap_exit_log();
     if (gfx_replay_async() && r_started && !plat_xchg32(&done, 1)) replay_log(game_frames, 1);
 }
 

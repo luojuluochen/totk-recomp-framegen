@@ -1,8 +1,10 @@
 // Colour adjustment on the present (vk_color.h): brightness, contrast, saturation and gamma of the game's picture, after
 // the game and before the FSR 1 pass or the blit scale it to the window. Settings TOTK_COLOR_BRIGHTNESS (-30..30, %
-// added), TOTK_COLOR_CONTRAST and TOTK_COLOR_SATURATION (%, 100 = unchanged) and TOTK_COLOR_GAMMA (exponent, 1 =
-// unchanged), read when the settings change; the menu's colour profiles only write these four. At the default values
-// nothing is recorded and the present is what it was. Design and preset values: STS78721's colour profiles (issue #136).
+// added), TOTK_COLOR_CONTRAST and TOTK_COLOR_SATURATION (%, 100 = unchanged), TOTK_COLOR_GAMMA (exponent, 1 =
+// unchanged), TOTK_COLOR_TINT (green/magenta, -100..100) and TOTK_COLOR_FOG (how much of a haze's lifted black to take
+// out, 0..100), read when the settings change; the menu's colour profiles only write the first four. At the default
+// values nothing is recorded and the present is what it was. Design and preset values: STS78721's colour profiles
+// (issue #136).
 //
 // One compute pass (shaders/color_grade.comp) reads the crop rectangle of the game's image and writes an RGBA16F image
 // of its size, which present_image then hands to FSR or the blit in place of the game's image. The HUD is part of that
@@ -123,7 +125,8 @@ static int adjusting(void) {
         C.adj[4] = (float)cfg_double("TOTK_COLOR_TINT") / 100.0f;
         C.adj[5] = (float)cfg_double("TOTK_COLOR_FOG") / 100.0f;
     }
-    return C.adj[0] != 0.0f || C.adj[1] != 1.0f || C.adj[2] != 1.0f || C.adj[3] != 1.0f || C.adj[4] != 0.0f || C.adj[5] != 0.0f;
+    return C.adj[0] != 0.0f || C.adj[1] != 1.0f || C.adj[2] != 1.0f || C.adj[3] != 1.0f || C.adj[4] != 0.0f ||
+           C.adj[5] != 0.0f;
 }
 
 static void barrier(VkCommandBuffer cb, VkImage img, VkImageLayout from, VkPipelineStageFlags2 ss, VkAccessFlags2 sa,

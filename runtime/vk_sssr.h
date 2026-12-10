@@ -15,14 +15,14 @@ int vk_sssr_on(void);
 int vk_sssr_blob(uint32_t effect, uint32_t pass, uint32_t options, void *out);
 
 // The inputs (normal, roughness) from the port's linear depth at the scene's composite: cb records; 0: not made.
-int vk_sssr_prepare(void *cb, uint64_t lin_depth, uint64_t lit, uint32_t w, uint32_t h, float proj_x, float proj_y,
-                    float far);
+int vk_sssr_prepare(void *cb, uint64_t lin_depth, uint64_t lit, const void *lin_tex, const void *lit_tex,
+                    uint32_t w, uint32_t h, float proj_x, float proj_y, float far);
 
 // One frame: cb records; scene is the lit colour (B10G11R11) mixed in place; depth the composite's D32; mv the motion
 // vectors (RG16F, pixels, as DLSS reads them). cam: the camera block's first 11 rows (view 0-2, view-projection 3-6,
 // projection 7-10, row-major 4-wide), which vk_dlaa.c already reads for the motion vectors. 0: not dispatched.
-int vk_sssr_exec(void *cb, uint64_t scene, uint64_t depth, uint64_t mv, uint32_t w, uint32_t h, const float *cam,
-                 uint64_t fence);
+int vk_sssr_exec(void *cb, uint64_t scene, uint64_t depth, uint64_t mv, const void *scene_tex, uint32_t w, uint32_t h,
+                 const float *cam, uint64_t fence);
 
 void vk_sssr_release(void);
 

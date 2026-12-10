@@ -12,7 +12,6 @@
 #include "vk_sssr.h"
 
 #include <math.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -25,6 +24,7 @@ extern "C" {
 #include "cfg.h"
 #include "host.h"
 #include "vk.h"
+#include "vk_exec.h"
 }
 
 #include "sssr_apply_spv.h"   // tools/build_shaders.py
@@ -94,14 +94,6 @@ static void scratch_free(void *p) {
 #endif
 }
 
-static void message(FfxMsgType type, const wchar_t *msg) {
-    static int n;
-    if (n++ >= 24) return;
-    char buf[512];
-    snprintf(buf, sizeof buf, "%ls", msg);
-    rt_log("sssr: SDK %s: %s", type == FFX_MESSAGE_TYPE_ERROR ? "error" : "warning", buf);
-}
-
 static VKAPI_ATTR void VKAPI_CALL no_label(VkCommandBuffer, const VkDebugUtilsLabelEXT *) {}
 static VKAPI_ATTR void VKAPI_CALL no_label_end(VkCommandBuffer) {}
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL device_proc(VkDevice d, const char *name) {
@@ -159,31 +151,20 @@ static void mul4(const float *a, const float *b, float *o) {   // o = a * b, col
         }
 }
 
-// ---- views of the game's images (kept: a view destroyed while a recorded command uses it faults the driver) --------
-static struct { VkImage img; VkFormat fmt; VkImageAspectFlags asp; VkImageView view; } *VC;
-static int VC_n, VC_cap;
-
+// A view of one of the game's images. It is made for the frame that records it and freed after that frame's
+// submission (vk_defer_view): a cache keyed by the VkImage handle served a view of a destroyed image once the driver
+// reused the handle, and the prep pass reading it took the device down.
 static VkImageView view_of(VkCtx *c, VkImage img, VkFormat fmt, VkImageAspectFlags asp) {
-    for (int i = 0; i < VC_n; i++)
-        if (VC[i].img == img && VC[i].fmt == fmt && VC[i].asp == asp) return VC[i].view;
-    if (VC_n == VC_cap) {   // (never waits for the device: this runs on the replay thread)
-        int nc = VC_cap ? VC_cap * 2 : 8;
-        void *np = realloc(VC, (size_t)nc * sizeof *VC);
-        if (!np) return VK_NULL_HANDLE;
-        VC = (decltype(VC))np, VC_cap = nc;
-    }
     VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vi.image = img, vi.viewType = VK_IMAGE_VIEW_TYPE_2D, vi.format = fmt, vi.subresourceRange = {asp, 0, 1, 0, 1};
     VkImageView v = VK_NULL_HANDLE;
     if (vkCreateImageView(c->device, &vi, NULL, &v) != VK_SUCCESS) return VK_NULL_HANDLE;
-    VC[VC_n].img = img, VC[VC_n].fmt = fmt, VC[VC_n].asp = asp, VC[VC_n].view = v, VC_n++;
+    vk_defer_view(v);
     return v;
 }
 
 static void views_drop(VkCtx *c) {
-    for (int i = 0; i < VC_n; i++) vkDestroyImageView(c->device, VC[i].view, NULL);
-    VC_n = 0, VC_cap = 0;
-    free(VC), VC = nullptr;
+    (void)c;
 }
 
 // ---- images ----------------------------------------------------------------------------------------------------
@@ -212,7 +193,7 @@ static void destroy_images(VkCtx *c) {
 }
 
 static bool make_images(VkCtx *c, uint32_t w, uint32_t h) {
-    const VkImageUsageFlags su = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+    const VkImageUsageFlags su = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (!img2d(c, w, h, VK_FORMAT_R16G16B16A16_SFLOAT, su, &S.nv, &S.nv_a, &S.nv_v) ||
         !img2d(c, w, h, VK_FORMAT_R16G16B16A16_SFLOAT, su, &S.nw, &S.nw_a, &S.nw_v) ||
         !img2d(c, w, h, VK_FORMAT_R16G16B16A16_SFLOAT, su, &S.mat, &S.mat_a, &S.mat_v) ||
@@ -435,8 +416,18 @@ static void barrier(VkCommandBuffer cb) {
     vkCmdPipelineBarrier2(cb, &di);
 }
 
-extern "C" int vk_sssr_prepare(void *cb_, uint64_t lin_depth, uint64_t lit, uint32_t w, uint32_t h, float px, float py,
-                              float far) {
+// A view of one of the game's images: the port's cache keyed by the texture (freed with it, vk_exec_image_gone) when
+// the caller passes its VkTexImage, else a view for this frame.
+static VkImageView game_view(VkCtx *c, const void *tex, VkImage img, VkFormat fmt, VkImageAspectFlags asp) {
+    if (tex) {
+        VkImageView v = vk_exec_target_view((const VkTexImage *)tex, fmt, VK_IMAGE_VIEW_TYPE_2D, asp, 0, 0, 1, 0);
+        if (v) return v;
+    }
+    return view_of(c, img, fmt, asp);
+}
+
+extern "C" int vk_sssr_prepare(void *cb_, uint64_t lin_depth, uint64_t lit, const void *lin_tex, const void *lit_tex,
+                              uint32_t w, uint32_t h, float px, float py, float far) {
     if (S.failed || !vk_sssr_on() || !cb_ || !lin_depth || !w || !h) return 0;
     VkCtx *c = vk_ctx();
     VkCommandBuffer cb = (VkCommandBuffer)cb_;
@@ -448,9 +439,9 @@ extern "C" int vk_sssr_prepare(void *cb_, uint64_t lin_depth, uint64_t lit, uint
         destroy_all(c);
     }
     if (!ensure(c, w, h, cb)) return 0;
-    VkImageView dv = view_of(c, (VkImage)lin_depth, VK_FORMAT_R32_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT);
+    VkImageView dv = game_view(c, lin_tex, (VkImage)lin_depth, VK_FORMAT_R32_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT);
     if (!dv) return 0;
-    VkImageView lv = view_of(c, (VkImage)lit, VK_FORMAT_B10G11R11_UFLOAT_PACK32, VK_IMAGE_ASPECT_COLOR_BIT);
+    VkImageView lv = game_view(c, lit_tex, (VkImage)lit, VK_FORMAT_B10G11R11_UFLOAT_PACK32, VK_IMAGE_ASPECT_COLOR_BIT);
     if (!lv) return 0;
     VkDescriptorImageInfo ii = {S.samp, dv, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo li = {S.samp, lv, VK_IMAGE_LAYOUT_GENERAL};
@@ -472,8 +463,8 @@ extern "C" int vk_sssr_prepare(void *cb_, uint64_t lin_depth, uint64_t lit, uint
     return 1;
 }
 
-extern "C" int vk_sssr_exec(void *cb_, uint64_t scene, uint64_t depth, uint64_t mv, uint32_t w, uint32_t h,
-                            const float *cam, uint64_t fence) {
+extern "C" int vk_sssr_exec(void *cb_, uint64_t scene, uint64_t depth, uint64_t mv, const void *scene_tex, uint32_t w,
+                            uint32_t h, const float *cam, uint64_t fence) {
     if (S.failed || !vk_sssr_on() || !cb_ || !scene || !depth || !mv || !cam || !w || !h) return 0;
     if (!S.prepared || w != S.prep_w || h != S.prep_h) return 0;   // no normals for this frame (or another size)
     VkCtx *c = vk_ctx();
@@ -512,7 +503,7 @@ extern "C" int vk_sssr_exec(void *cb_, uint64_t scene, uint64_t depth, uint64_t 
     wait_ring(fence);
     // 1. the view-space normal to world space (SSSR multiplies by the view matrix itself)
     if (!noconv) {
-        VkDescriptorImageInfo ni = {S.splin, S.nv_v, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo ni = {S.samp, S.nv_v, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo oi = {VK_NULL_HANDLE, S.nw_v, VK_IMAGE_LAYOUT_GENERAL};
         VkWriteDescriptorSet ws[3] = {
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ni, NULL, NULL},
@@ -565,20 +556,8 @@ extern "C" int vk_sssr_exec(void *cb_, uint64_t scene, uint64_t depth, uint64_t 
     memcpy(dd.invView, invv, sizeof invv);
     memcpy(dd.prevViewProjection, S.prev_vp, sizeof S.prev_vp);
     dd.renderSize = {w, h};
-    // The port's motion vectors are in pixels (what DLSS reads); the SDK's temporal reprojection adds them to a UV,
-    // so the scale takes them there. TOTK_SSSR_MV_SIGN=-1 / TOTK_SSSR_MV_YFLIP=1 test the convention: the history
-    // reprojection is the only consumer, and its sign shows as grain in motion.
-    static float mv_sign = 1.0f, mv_yflip = 1.0f;
-    static int mv_read;
-    if (!mv_read) {
-        mv_read = 1;
-        mv_sign = -1.0f;   // measured: the port's vectors run current minus previous, the other way round from the SDK's
-        const char *sv = cfg_get("TOTK_SSSR_MV_SIGN");
-        if (sv && *sv && atoi(sv) > 0) mv_sign = 1.0f;
-        const char *yv = cfg_get("TOTK_SSSR_MV_YFLIP");
-        if (yv && *yv && strcmp(yv, "0") != 0) mv_yflip = -1.0f;
-    }
-    dd.motionVectorScale = {1.0f, 1.0f};   // (the pass writes UV already)
+    // sssr_mv.comp writes UV already (previous minus current), so the SDK scales nothing.
+    dd.motionVectorScale = {1.0f, 1.0f};
     dd.iblFactor = 0.0f;
     dd.normalUnPackMul = 2.0f;
     dd.normalUnPackAdd = -1.0f;
@@ -606,7 +585,8 @@ extern "C" int vk_sssr_exec(void *cb_, uint64_t scene, uint64_t depth, uint64_t 
     if (!noapply) {
         VkDescriptorImageInfo ri = {S.splin, S.out_v, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo ni = {S.splin, S.nw_v, VK_IMAGE_LAYOUT_GENERAL};
-        VkImageView ov = view_of(c, (VkImage)scene, VK_FORMAT_B10G11R11_UFLOAT_PACK32, VK_IMAGE_ASPECT_COLOR_BIT);
+        VkImageView ov = game_view(c, scene_tex, (VkImage)scene, VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+                                   VK_IMAGE_ASPECT_COLOR_BIT);
         if (!ov) return 0;
         VkDescriptorImageInfo oi = {VK_NULL_HANDLE, ov, VK_IMAGE_LAYOUT_GENERAL};
         VkWriteDescriptorSet ws[3] = {

@@ -8,7 +8,7 @@ recomp/gen.py, tools/build_game.py, tools/make_romfs_patches.py and tools/prepar
 with the bundled clang (hostcheck.c).
 
 Install folder: exefs/, romfs/ (romfs.bin, index.json), profile/, shared-fonts/ (Chinese and Korean text), totk.exe
-and its DLLs, nvngx_dlss.dll (with --dlss), amd_fidelityfx_loader_vk.dll and amd_fidelityfx_upscaler_vk.dll (with
+and its DLLs, nvngx_dlss.dll and nvngx_dlssg.dll (with --dlss), amd_fidelityfx_loader_vk.dll and amd_fidelityfx_upscaler_vk.dll (with
 --fsr), romfs-index.bin, romfs-patches/, romfs-patches-xbox/,
 romfs-patches-xbox-label/, romfs-patches-pc/, romfs-patches-<w>x<h>/ and romfs-patches-<style>-<w>x<h>/ (for the
 screen shapes and the prompts style this player needs, installer/screens.py), totk_xlate.exe, the
@@ -507,7 +507,9 @@ class Check(Step):
             raise InstallError('check.release_incomplete', paths=missing[:5])
         if dest.exists() and not dest.is_dir():
             raise InstallError('check.dest_not_folder', path=str(dest))
-        own = (ctx.temp, *ctx.temp.parents)   # a temp folder inside the install folder (installer/cli.py) is ours
+        # A temp folder inside the install folder (installer/cli.py) is ours. A totk.ini alone is the player's settings
+        # (RecompLauncher writes its settings there before the first setup run): Cleanup's ini.write keeps its lines.
+        own = (ctx.temp, *ctx.temp.parents, dest / 'totk.ini')
         if ctx.mode == 'install' and dest.is_dir() and any(p not in own for p in dest.iterdir()):
             raise InstallError('check.dest_not_empty', path=str(dest))
         lang = requested_lang(ctx)
@@ -984,6 +986,9 @@ class Fonts(Step):
         return fingerprint('fonts-1', lang, str(firmware), firmware_stamp(firmware))
 
     def current(self, ctx, record):
+        target = ctx.dest / SHARED_FONTS
+        if not target.exists() and target.with_name(SHARED_FONTS + '.old').exists():
+            return False
         if requested_lang(ctx) not in ini.NEED_SHARED_FONTS or not getattr(ctx.options, 'firmware', None):
             return True
         return shared_fonts_ready(ctx.dest)
@@ -995,6 +1000,14 @@ class Fonts(Step):
         return True
 
     def run(self, ctx):
+        target = ctx.dest / SHARED_FONTS
+        new, old = target.with_name(SHARED_FONTS + '.new'), target.with_name(SHARED_FONTS + '.old')
+        # Recover a run stopped between the two renames, even when this run needs no extraction.
+        try:
+            if not target.exists() and old.exists():
+                os.replace(old, target)
+        except OSError as e:
+            raise InstallError('fonts.copy_failed', path=str(target), detail=str(e)) from None
         lang = getattr(ctx, 'lang', None) or requested_lang(ctx)
         if lang not in ini.NEED_SHARED_FONTS:
             return {}
@@ -1020,12 +1033,34 @@ class Fonts(Step):
         if missing or not (out / 'manifest.json').is_file():
             raise InstallError('fonts.incomplete', files=', '.join(missing) or 'manifest.json')
         ctx.reporter.progress('fonts', 'copy', force=True)
+
+        def clean(path):
+            try:
+                remove(path)
+            except OSError as e:
+                ctx.reporter.log(f'fonts: could not remove {path}: {e}')
+
         try:
             ctx.dest.mkdir(parents=True, exist_ok=True)
-            remove(ctx.dest / SHARED_FONTS)
-            shutil.move(str(out), str(ctx.dest / SHARED_FONTS))
-        except OSError as e:
-            raise InstallError('fonts.copy_failed', path=str(ctx.dest / SHARED_FONTS), detail=str(e)) from None
+            remove(new)
+            # Stage on the destination's volume: the extraction may have used a different --temp drive.
+            shutil.copytree(out, new)
+            remove(old)   # target is present whenever an earlier backup needed recovery
+            if target.exists():
+                os.replace(target, old)
+            os.replace(new, target)
+        except (OSError, KeyboardInterrupt) as e:
+            if not target.exists() and old.exists():
+                try:
+                    os.replace(old, target)
+                except OSError as rollback_error:
+                    ctx.reporter.log(f'fonts: the previous set remains in {old}: {rollback_error}')
+            clean(new)
+            if isinstance(e, KeyboardInterrupt):
+                raise
+            raise InstallError('fonts.copy_failed', path=str(target), detail=str(e)) from None
+        clean(old)
+        clean(out)
         return {'files': len(SHARED_FONT_FILES)}
 
 
@@ -1601,11 +1636,13 @@ class Prepare(Step):
 def bind_lines(dest):
     """The bind_ lines of the install's totk.ini (the Controls tab writes them), '' without the file."""
     try:
-        text = (dest / 'totk.ini').read_text(encoding='utf-8', errors='replace')
+        text = (dest / 'totk.ini').read_text(encoding='utf-8-sig', errors='replace')
     except OSError:
         return ''
-    return '\n'.join(s for s in (line.split('#')[0].split(';')[0].strip() for line in text.splitlines())
-                     if s.lower().startswith('bind_'))
+    # cfg.c accepts the TOTK_ prefix and quoted values. Keep the complete binding lines in the fingerprint and pass
+    # the ini to the generator even when its only binding uses that prefix.
+    return '\n'.join(line.strip() for line in text.splitlines()
+                     if re.match(r'^\s*(?:totk_)?bind_\w+\s*=', line, re.IGNORECASE))
 
 
 def pc_binds(dest):
@@ -1772,14 +1809,17 @@ class Shapes(Step):
 # with --dlss it downloads NVIDIA's own copy from the DLSS SDK repository (NVIDIA RTX SDK license) at a pinned tag and
 # checks its hash. The game runs without it; dlaa and the DLSS modes then do nothing.
 DLSS_DLL = 'nvngx_dlss.dll'
+DLSSG_DLL = 'nvngx_dlssg.dll'   # NGX's frame generation (frame_gen = dlssg)
 DLSS_VERSION = '310.9.1'
+# DLSS frame generation needs 310.9.16: 310.9.1's plugin ignored the motion-vector input on Vulkan here and the
+# generated pictures showed the player character as a blend of two real frames (everyone else interpolated fine).
+DLSSG_VERSION = '310.9.16'
 DLSS_URL = f'https://raw.githubusercontent.com/NVIDIA/DLSS/v{DLSS_VERSION}/lib/Windows_x86_64/rel/{DLSS_DLL}'
+DLSSG_URL = f'https://raw.githubusercontent.com/NVIDIA/DLSS/v{DLSSG_VERSION}/lib/Windows_x86_64/rel/{DLSSG_DLL}'
 DLSS_SIZE = 58956912
 DLSS_SHA256 = '3975567b8943c53acce397f2b72380092f84f162d00b0d2c7d08a1025c563983'
-DLSSG_DLL = 'nvngx_dlssg.dll'   # DLSS Frame Generation: generated images between the game's own frames
-DLSSG_URL = f'https://raw.githubusercontent.com/NVIDIA/DLSS/v{DLSS_VERSION}/lib/Windows_x86_64/rel/{DLSSG_DLL}'
-DLSSG_SIZE = 7460976
-DLSSG_SHA256 = 'ff6e90eb78b827927dff5b4ecc6b1c870c2e9bca29ed9f48c7d348cc9e170b82'
+DLSSG_SIZE = 7506544
+DLSSG_SHA256 = '8d59d49b36410dd6b62fef2503a5871d347415bd85d943fa0848563a95dd50c7'
 DLSS_LICENSE = 'https://github.com/NVIDIA/DLSS/blob/main/LICENSE.txt'
 
 
@@ -1789,21 +1829,28 @@ def nvidia_rtx(host):
 
 
 class Dlss(Step):
-    """With --dlss on Windows and an NVIDIA RTX GPU: nvngx_dlss.dll (DLSS/DLAA) and nvngx_dlssg.dll (frame generation)
-    next to totk.exe. A DLL the player put there (another version) is kept. A failed download warns and is tried again
-    on the next run; the game runs without it."""
+    """With --dlss on Windows and an NVIDIA RTX GPU: nvngx_dlss.dll and nvngx_dlssg.dll next to totk.exe. A library the
+    player put there (another version) is kept. A failed download warns and is tried again on the next run; the game
+    runs without it."""
 
     id = 'dlss'
 
     def key(self, ctx):
         if not getattr(ctx.options, 'dlss', False):
-            return fingerprint('dlss-2', 'off')
-        return fingerprint('dlss-2', DLSS_VERSION, DLSS_SHA256, DLSSG_SIZE, DLSSG_SHA256)
+            return fingerprint('dlss-3', 'off')
+        return fingerprint('dlss-3', DLSS_VERSION, DLSS_SHA256, DLSSG_VERSION, DLSSG_SHA256)
 
     def current(self, ctx, record):
         if record.get('failed'):
             return False
-        return not record.get('installed') or ((ctx.dest / DLSS_DLL).is_file() and (ctx.dest / DLSSG_DLL).is_file())
+        # The host check runs before planning: a portable install may now have an RTX GPU or be on Windows.
+        if record.get('skipped') == 'no_rtx':
+            return os.name != 'nt' or not nvidia_rtx(getattr(ctx, 'host', None))
+        if record.get('skipped') == 'not_windows':
+            return os.name != 'nt'
+        if record.get('installed') or record.get('kept'):
+            return (ctx.dest / DLSS_DLL).is_file() and (ctx.dest / DLSSG_DLL).is_file()
+        return True
 
     def run(self, ctx):
         if not getattr(ctx.options, 'dlss', False):
@@ -1814,7 +1861,8 @@ class Dlss(Step):
             # The box is ticked by default, so most players without an RTX GPU never chose it: a log line, no warning
             ctx.reporter.log('dlss: no NVIDIA RTX GPU among the Vulkan devices, nothing downloaded')
             return {'skipped': 'no_rtx'}
-        rep, failed = ctx.reporter, False
+        rep = ctx.reporter
+        kept = False
         for dll, url, size, sha in ((DLSS_DLL, DLSS_URL, DLSS_SIZE, DLSS_SHA256),
                                     (DLSSG_DLL, DLSSG_URL, DLSSG_SIZE, DLSSG_SHA256)):
             target = ctx.dest / dll
@@ -1822,6 +1870,7 @@ class Dlss(Step):
                 if file_sha256(target) == sha:
                     continue
                 rep.warning('warn.dlss_kept', path=str(target))
+                kept = True
                 continue
             part = ctx.temp / (dll + '.part')
             rep.progress('dlss', 'download', 0, size, 'bytes', force=True)
@@ -1844,8 +1893,8 @@ class Dlss(Step):
             except (OSError, http.client.HTTPException) as e:
                 remove(part)
                 rep.warning('warn.dlss_download_failed', url=url, detail=str(e)[:300])
-                failed = True
-        return {'failed': True} if failed else {'installed': DLSS_VERSION}
+                return {'failed': True}
+        return {'kept': True} if kept else {'installed': DLSS_VERSION}
 
 
 # ---- 8. AMD FSR
@@ -1880,6 +1929,11 @@ class Fsr(Step):
     def current(self, ctx, record):
         if record.get('failed'):
             return False
+        if record.get('kept'):
+            present = [(ctx.dest / name, sha) for name, _, sha in FSR_FILES if (ctx.dest / name).is_file()]
+            # Older runs kept an interrupted install's matching half as if it belonged to the player.
+            # A differing library still belongs to the player; only a missing pinned member needs repair.
+            return any(file_sha256(path) != sha for path, sha in present) or len(present) == len(FSR_FILES)
         return not record.get('installed') or all((ctx.dest / name).is_file() for name, _, _ in FSR_FILES)
 
     def run(self, ctx):
@@ -1889,18 +1943,20 @@ class Fsr(Step):
             return {'skipped': 'not_windows'}
         rep = ctx.reporter
         present = [ctx.dest / name for name, _, _ in FSR_FILES if (ctx.dest / name).is_file()]
-        if present:
-            if all((ctx.dest / name).is_file() and file_sha256(ctx.dest / name) == sha for name, _, sha in FSR_FILES):
-                return {'installed': FSR_VERSION}
-            # A set the player put there (or half of one): kept as it is, the loader and its effect belong together
+        if any(path.is_file() and file_sha256(path) != sha for name, _, sha in FSR_FILES
+               for path in (ctx.dest / name,)):
+            # Never mix the pinned SDK with a library from another version, even if only one is present.
             rep.warning('warn.fsr_kept', path=str(present[0]))
             return {'kept': True}
-        total, done = sum(size for _, size, _ in FSR_FILES), 0
+        missing = [(name, size, sha) for name, size, sha in FSR_FILES if not (ctx.dest / name).is_file()]
+        if not missing:
+            return {'installed': FSR_VERSION}
+        total, done = sum(size for _, size, _ in missing), 0
         rep.progress('fsr', 'download', 0, total, 'bytes', force=True)
         rep.log(f'fsr: {FSR_BASE} (license {FSR_LICENSE})')
-        parts = []
+        parts, published = [], []
         try:
-            for name, size, sha in FSR_FILES:
+            for name, size, sha in missing:
                 url, part = FSR_BASE + name, ctx.temp / (name + '.part')
                 parts.append(part)
                 part.parent.mkdir(parents=True, exist_ok=True)
@@ -1914,15 +1970,23 @@ class Fsr(Step):
                 if got != size or h.hexdigest() != sha:
                     raise OSError(f'{name}: {got} bytes, SHA-256 {h.hexdigest()[:16]}, not the expected file')
                 done += size
-            # both downloaded and checked: only then into the install folder, so it never holds half a set
-            for (name, _, _), part in zip(FSR_FILES, parts):
-                replace_file(part, ctx.dest / name)
+            # Check all missing members before publishing. A killed run may leave a matching subset, which the
+            # next run completes without replacing its existing files.
+            for (name, _, _), part in zip(missing, parts):
+                target = ctx.dest / name
+                replace_file(part, target)
+                published.append(target)
                 remove(part)
         # urllib's errors, timeouts and a bad file; a connection cut mid-file raises http.client.IncompleteRead,
         # which is not an OSError
-        except (OSError, http.client.HTTPException) as e:
-            for part in parts:
-                remove(part)
+        except (OSError, http.client.HTTPException, KeyboardInterrupt) as e:
+            for path in [*published, *parts]:
+                try:
+                    remove(path)
+                except OSError as cleanup_error:
+                    rep.log(f'fsr: could not remove incomplete install file {path}: {cleanup_error}')
+            if isinstance(e, KeyboardInterrupt):
+                raise
             rep.warning('warn.fsr_download_failed', url=FSR_BASE, detail=str(e)[:300])
             return {'failed': True}
         return {'installed': FSR_VERSION}
