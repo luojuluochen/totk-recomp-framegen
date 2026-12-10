@@ -1,6 +1,7 @@
 """Assemble the release folder of docs/installer.md ("Release layout") from pinned downloads.
 
     .venv-py314\\Scripts\\python tools\\make_release.py --out build/release/TotK-Setup [--zip build/release/TotK-Setup.zip]
+                                                 [--bundle-dlss]
     .venv-py314\\Scripts\\python tools\\make_release.py --out build/release/TotK-Setup --prove
 
 Needs Python 3.14 (tarfile reads the MSYS2 .zst packages), uv on PATH and network access on the first run. Downloads are
@@ -17,6 +18,10 @@ cached in toolchain/release-dl/ and checked against the sha256 in PINS; a mismat
     recomp/, tools/, data/, installer/, licenses/, THIRD_PARTY_NOTICES.md, totk.ini.example
     data/pgo-<v>.profdata  build/pgo's execution profile of an update (tools/pgo.py) and its .json record: the
                install compiles that update's code and the runtime libraries with it
+    dlss/      with --bundle-dlss: NVIDIA's pinned nvngx_dlss.dll and nvngx_dlssg.dll, for an offline install (the
+               setup copies them next to totk.exe), and the NVIDIA RTX SDK license text in licenses/. The setup ships
+               neither file otherwise; they go under that license as part of this application, not as a stand-alone
+               distribution of the SDK.
     VERSION    the repository's VERSION plus the commit, 0.1.0+973c626; the installer's release string
     TotK-Setup.exe  installer/launcher/launcher.c built with llvm/ (-mwindows): starts python/pythonw.exe -m installer.gui
                Everything else is the build kit the setup copies into the install folder (installer/layout.py KIT_ITEMS)
@@ -62,6 +67,8 @@ import shader_list  # noqa: E402
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from installer.guilogic import UI_LANGUAGES  # noqa: E402
+from installer.steps import (DLSS_DLL, DLSS_SIZE, DLSS_SHA256, DLSS_URL, DLSSG_DLL, DLSSG_SIZE, DLSSG_SHA256,  # noqa: E402
+                             DLSSG_URL, DLSS_VERSION)
 MAIN_ROOT = (ROOT / 'build').resolve().parent   # build/, generated/, toolchain/ and refs/ are junctions in a worktree
 DL = MAIN_ROOT / 'toolchain' / 'release-dl'
 WORK = MAIN_ROOT / 'toolchain' / 'release-work'   # unpacked downloads
@@ -357,6 +364,37 @@ def build_deps(out):
     shutil.copy2(zstd / 'lib' / 'libzstd.a', d / 'lib')
 
 
+def fetch_url(url):
+    with urllib.request.urlopen(url, timeout=120) as r:
+        return r.read()
+
+
+def bundle_dlss(out):
+    """--bundle-dlss: NVIDIA's two DLSS libraries in dlss/ next to the setup (copied for an offline install), with
+    NVIDIA's RTX SDK license text. Distributed under that license as part of this application, not as a stand-alone
+    SDK download; the setup ship neither file otherwise."""
+    d = out / 'dlss'
+    d.mkdir(parents=True, exist_ok=True)
+    (d / 'README.txt').write_text(
+        'NVIDIA DLSS libraries bundled with this setup, under the NVIDIA RTX SDK license\n'
+        '(licenses/NVIDIA-RTX-SDK-LICENSE.txt, github.com/NVIDIA/DLSS):\n'
+        '  nvngx_dlss.dll   DLSS super resolution and DLAA\n'
+        '  nvngx_dlssg.dll  DLSS frame generation\n'
+        'They are part of this application, not a stand-alone distribution of the SDK. The setup copies them next to\n'
+        'totk.exe when DLSS is ticked; offline installs need no download.\n',
+        encoding='utf-8', newline='\n')
+    for dll, url, size, sha in ((DLSS_DLL, DLSS_URL, DLSS_SIZE, DLSS_SHA256),
+                                (DLSSG_DLL, DLSSG_URL, DLSSG_SIZE, DLSSG_SHA256)):
+        data = fetch_url(url)
+        if len(data) != size or hashlib.sha256(data).hexdigest() != sha:
+            raise SystemExit(f'bundle-dlss: {url} is not the pinned file ({len(data)} bytes)')
+        (d / dll).write_bytes(data)
+        print(f'dlss: {dll}, {len(data)} bytes, SHA-256 {sha[:16]}')
+    lic = fetch_url(f'https://raw.githubusercontent.com/NVIDIA/DLSS/v{DLSS_VERSION}/LICENSE.txt')
+    (out / 'licenses' / 'NVIDIA-RTX-SDK-LICENSE.txt').write_bytes(lic)
+    print('dlss: NVIDIA RTX SDK license text in licenses/NVIDIA-RTX-SDK-LICENSE.txt')
+
+
 def collect_licenses(out):
     lic = out / 'licenses'
     lic.mkdir(parents=True, exist_ok=True)
@@ -623,6 +661,9 @@ def main():
     ap.add_argument('--out', type=Path, required=True, help='release folder (replaced)')
     ap.add_argument('--zip', type=Path, help='also write the folder as this zip')
     ap.add_argument('--prove', action='store_true', help='only run the compile-and-probe check on an existing folder')
+    ap.add_argument('--bundle-dlss', action='store_true',
+                    help="also put NVIDIA's pinned nvngx_dlss.dll and nvngx_dlssg.dll in dlss/ (NVIDIA RTX SDK license, "
+                         'as part of this application) for offline installs, with the license text')
     ap.add_argument('--cpu', choices=('v2', 'v3'), default='v3',
                     help='--prove: build and run the check for this CPU level (default v3)')
     args = ap.parse_args()
@@ -644,6 +685,8 @@ def main():
     write_recomplauncher(out)
     build_launcher(out, llvm)
     collect_licenses(out)
+    if args.bundle_dlss:
+        bundle_dlss(out)
     check_folder(out)
     check_bundle(out)
     sizes(out)
