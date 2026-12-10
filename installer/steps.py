@@ -1872,6 +1872,20 @@ class Dlss(Step):
                 rep.warning('warn.dlss_kept', path=str(target))
                 kept = True
                 continue
+            # Offline installs: NVIDIA's two pinned files put by the player in a dlss folder next to the setup (or next
+            # to TotK-Setup.exe) are copied instead of downloaded. The setup ships neither (NVIDIA's RTX SDK license).
+            root = getattr(getattr(ctx, 'layout', None), 'root', None)
+            local = next((p for p in (root / 'dlss' / dll, root / dll) if p.is_file()), None) if root else None
+            if local is not None:
+                if file_sha256(local) == sha:
+                    part = ctx.temp / (dll + '.part')
+                    part.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(local, part)
+                    replace_file(part, target)
+                    remove(part)
+                    rep.log(f'dlss: {dll} copied from {local}')
+                    continue
+                rep.log(f'dlss: {local} is not the pinned {dll}; downloading it')
             part = ctx.temp / (dll + '.part')
             rep.progress('dlss', 'download', 0, size, 'bytes', force=True)
             rep.log(f'dlss: {url} (license {DLSS_LICENSE})')
