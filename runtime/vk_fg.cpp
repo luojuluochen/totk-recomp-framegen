@@ -169,6 +169,7 @@ static struct {
     uint32_t iw, ih;
     VkFormat ifmt, ofmt;            // hl's and out's formats
     bool iconv;                     // cur exists
+    int nout_alloc;                 // generated-picture slots allocated per ring slot (dlssg: the multiplier in use)
     Img hl[FG_RING], out[FG_RING][3];
     Img hl_fallback;                // only when hudless_draw's pipeline cannot be made: a blit target for the HUD-less copy
     VkImageView hl_dst_view[FG_RING];   // hl[i] as hudless_draw's colour attachment (its sRGB view)
@@ -609,7 +610,9 @@ static bool img_make_view(VkCtx *c, Img *m, VkFormat f) {
 // generated frame in RGBA16F (the SDK keeps a weight in the output's alpha between its passes, so a format without
 // alpha will not do), and with conv the image for the float picture's RGBA16F copy.
 static bool images_for(VkCommandBuffer cb, uint32_t w, uint32_t h, VkFormat hl_fmt, bool conv) {
-    if (g.hl[0].img && g.iw == w && g.ih == h && g.ifmt == hl_fmt && g.iconv == conv) return true;
+    int need = g.dlssg ? (g.count > 0 ? g.count : 1) : 1;
+    if (g.hl[0].img && g.iw == w && g.ih == h && g.ifmt == hl_fmt && g.iconv == conv && g.nout_alloc >= need)
+        return true;
     VkCtx *c = vk_ctx();
     if (g.hl[0].img) {
         vk_present_drain();
@@ -632,7 +635,7 @@ static bool images_for(VkCommandBuffer cb, uint32_t w, uint32_t h, VkFormat hl_f
     // the HUD is not; without a view the blit into hl_fallback and the copy cover it.
     VkFormat out_fmt = hdr ? VK_FORMAT_R16G16B16A16_SFLOAT : g.dlssg ? hl_fmt : VK_FORMAT_R8G8B8A8_UNORM;
     VkFormat srgb_fmt = hl_fmt == VK_FORMAT_B8G8R8A8_UNORM ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_R8G8B8A8_SRGB;
-    int nout = g.dlssg ? 3 : 1;
+    int nout = need;
     bool ok = true;
     if (!hdr) g.hl_srgb_fmt = srgb_fmt;
     if (ok && conv) ok = img_make(c, cb, &g.cur, w, h, VK_FORMAT_R16G16B16A16_SFLOAT, t | VK_IMAGE_USAGE_SAMPLED_BIT, 0);
@@ -659,6 +662,7 @@ static bool images_for(VkCommandBuffer cb, uint32_t w, uint32_t h, VkFormat hl_f
         return false;
     }
     g.iw = w, g.ih = h, g.ifmt = hl_fmt, g.ofmt = out_fmt, g.iconv = conv;
+    g.nout_alloc = nout;
     return true;
 }
 
@@ -817,6 +821,7 @@ extern "C" int vk_fg_prepare(VkCommandBuffer cb, const VkFgScene *s) {
         if (n < 1) n = 1;
         if (n > maxm - 1) n = maxm - 1;
         g.count = n;
+        if (g.hl[0].img && g.iw && g.count > g.nout_alloc) g.iw = 0;   // the HUD-less copy makes the ring for the new count
         g.rw = s->w, g.rh = s->h;
         g.sc = *s, g.have_scene = true;
         // (a scene size change is not a reset: the feature runs with dynamic resolution and takes each frame's
@@ -1271,8 +1276,10 @@ static bool fg_wait_ring(uint64_t fence) {
 // chunked or asynchronous replay, where the command that reads it can be submitted after that fence (the driver then
 // accessed a freed object: nvoglv64 access violation in the recorder thread).
 static VkImageView dlssg_color_view(VkImage img, VkFormat f) {
-    static struct { VkImage img; VkFormat fmt; VkImageView view; } tab[8];
-    static int n;
+    // Grows with the window textures seen: a fixed 8 entries made every frame of a ninth texture create (and leak) a
+    // view. Views still live until the device goes, as above.
+    static struct { VkImage img; VkFormat fmt; VkImageView view; } *tab;
+    static int n, cap;
     for (int i = 0; i < n; i++)
         if (tab[i].img == img && tab[i].fmt == f) return tab[i].view;
     VkCtx *c = vk_ctx();
@@ -1281,11 +1288,13 @@ static VkImageView dlssg_color_view(VkImage img, VkFormat f) {
     vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     VkImageView v = VK_NULL_HANDLE;
     if (vkCreateImageView(c->device, &vi, NULL, &v) != VK_SUCCESS) return VK_NULL_HANDLE;
-    if (n < 8) tab[n++] = {img, f, v};
-    else {   // (more window textures than the table holds: the view stays until the device goes)
-        static int said;
-        if (!said) said = 1, rt_log("fg: more than 8 window textures in a run: their views live until the device goes");
+    if (n == cap) {
+        int nc = cap ? cap * 2 : 16;
+        void *nt = realloc(tab, sizeof *tab * (size_t)nc);
+        if (!nt) return v;   // (out of memory: the view still serves this frame)
+        tab = static_cast<decltype(tab)>(nt), cap = nc;
     }
+    tab[n++] = {img, f, v};
     return v;
 }
 
@@ -1299,6 +1308,10 @@ static int generate_dlssg(VkCommandBuffer cb, uint64_t fence, uint64_t frame, Vk
     int n = g.count;
     if (n < 1) n = 1;
     if (n > vk_dlssg_max_mult() - 1) n = vk_dlssg_max_mult() - 1;
+    if (n > g.nout_alloc) {
+        if (g.nout_alloc < 1) return 0;
+        n = g.nout_alloc;   // (the ring did not grow yet; the next frame has it)
+    }
     if (g.ifmt != wf || g.iw != w || g.ih != h || g.ofmt != wf) {
         static int said;
         if (said++ < 4)

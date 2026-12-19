@@ -24,7 +24,7 @@
 // Copyright (c) 2026 Revivedx and the Savage Wind Recomp contributors, Copyright (c) 2026 Peiikai),
 // runtime/nvn/vulkan/device.c present_wait_turn.
 //
-// Asynchronous replay (TOTK_REPLAY_ASYNC, default 0; 1 turns it on): nvnQueueSubmitCommands
+// Asynchronous replay (TOTK_REPLAY_ASYNC, default 1; 0 turns it off): nvnQueueSubmitCommands
 // and nvnQueuePresentTexture only queue. Each item gets its timeline value at enqueue (vk_sync_reserve), in queue
 // order; the replay thread runs the synchronous submit and present bodies in that order, so every value is signalled
 // by the submission it was handed out for. The game runs at most one frame ahead: queueing present N waits until the
@@ -70,7 +70,7 @@ static int pj_head, pj_n, present_thread;
 // was called: a wait for no present pending or being blitted starved while another thread keeps the slot filled (the next
 // present queued during each blit), and its callers are game threads (pool and texture teardown, texel writes).
 // Metroid Prime 4 Recomp fc1e5e1 saw the movie thread held 13 s in nvnTextureWriteTexels that way.
-static uint64_t p_queued, p_done;
+static uint64_t p_queued, p_done, p_present_value;
 
 // Sleeps on a high-resolution timer to 600 us before at, then yields until at: the timer alone wakes up to ~0.5 ms late.
 static void wait_until(uint64_t at) {
@@ -384,6 +384,7 @@ static void present_main(void *arg) {
             vk_completion_add(f, pt_done, (void *)(uintptr_t)pn);
         }
         plat_mutex_lock(&pl);
+        if (f > p_present_value) p_present_value = f;
         p_done++;
         plat_cond_broadcast(&pcv);
         plat_mutex_unlock(&pl);
@@ -456,6 +457,10 @@ static void present_image(const tex_t *t, const int crop[4], uint64_t at_ns, uin
             vk_present_drain();
             uint64_t f = vk_sync_submit(NULL, 0);
             if (f != value) rt_fatal("vk: skipped present signalled %llu, queued as %llu", (unsigned long long)f, (unsigned long long)value);
+            plat_mutex_lock(&pl);
+            if (f > p_present_value) p_present_value = f;
+            plat_cond_broadcast(&pcv);
+            plat_mutex_unlock(&pl);
         }
         return;
     }
@@ -490,6 +495,7 @@ enum { RI_SUBMIT, RI_PRESENT, RI_RELEASE, RI_POOL_FINI, RI_WRITE_TEXELS };
 typedef struct {
     int kind, n, has_crop, crop[4];
     uint64_t value, submit_no, at, queued, pid;   // pid: the game's frame when it queued the item (present ID)
+    uint64_t need_present;   // RI_SUBMIT: the newest present value reserved before it; the timeline submit waits for it
     double step;        // RI_PRESENT: the game step the frame was simulated with (frame_step_now_s)
     uint64_t *h;
     const tex_t *tex;   // RI_RELEASE: a copy the item owns (the game may reuse the object's memory)
@@ -524,10 +530,9 @@ static int q_fini, q_wt;   // TOTK_REPLAY_QUEUE_POOL_FINI, TOTK_REPLAY_QUEUE_WRI
 int vk_replay_async(void) {
     static int on = -1;
     if (__atomic_load_n(&on, __ATOMIC_ACQUIRE) < 0) {
-        // Off by default. Where the game waits for the GPU it overlaps the replay with the game threads (a GTX 1650 in
-        // the Depths went from 450-686 frames over 50 ms a minute to 10-13, issue #88), the only place a gain was
-        // measured. While it was the default, a GTX 1660 Ti at the 60 fps cap with the GPU at 26 % reported uneven
-        // motion that 0.3.4 did not have (#659). It adds up to a frame of latency.
+        // On by default here: it overlaps the CPU replay and GPU preparation with the game threads (upstream's #88
+        // gain), and the present-order wait (present_order_wait) keeps the paced frame generation presents in
+        // timeline order, which the uneven motion of #659 came from. Adds up to one frame of latency.
         int v = cfg_bool("TOTK_REPLAY_ASYNC");
         q_fini = v && cfg_bool("TOTK_REPLAY_QUEUE_POOL_FINI");
         q_wt = v && cfg_bool("TOTK_REPLAY_QUEUE_WRITE_TEXELS");
@@ -633,6 +638,14 @@ static uint64_t submit_sync(const uint64_t *handles, int n) {
     return vk_sync_submit(handles, n);
 }
 
+// Waits until the present thread submitted the present value need_present (it signals the values in timeline order).
+static void present_order_wait(uint64_t need_present) {
+    if (!need_present) return;
+    plat_mutex_lock(&pl);
+    while (p_present_value < need_present) plat_cond_wait(&pcv, &pl);
+    plat_mutex_unlock(&pl);
+}
+
 static void replay_main(void *arg) {
     (void)arg;
     perf_replay_thread();
@@ -648,6 +661,7 @@ static void replay_main(void *arg) {
         plat_mutex_unlock(&rl);
         if (it.kind == RI_SUBMIT) {
             vk_reflex_submit_frame(it.pid);   // the replay thread submits the frame the game was on when it queued it
+            present_order_wait(it.need_present);
             uint64_t f = submit_sync(it.h, it.n);
             if (f != it.value)
                 rt_fatal("vk: replayed submission signalled %llu, queued as %llu", (unsigned long long)f,
@@ -720,6 +734,12 @@ static uint64_t replay_enqueue(ReplayItem *it) {
         core_back_unlocked(&away);
     }
     it->value = it->kind == RI_SUBMIT || it->kind == RI_PRESENT ? vk_sync_reserve() : 0;   // the others signal nothing
+    // The present's timeline value is signalled by the present thread after the blits, so a submission queued after a
+    // present must not take a higher value before that one is submitted: the replay thread waits for it there. The
+    // wait is normally zero: the present thread submits the blits and the value as soon as the job arrives.
+    static uint64_t reserved_present_last;
+    it->need_present = it->kind == RI_SUBMIT ? reserved_present_last : 0;
+    if (it->kind == RI_PRESENT) reserved_present_last = it->value;
     rq[(rq_head + rq_n) % RQ_CAP] = *it;
     rq_n++;
     plat_cond_broadcast(&rcv);

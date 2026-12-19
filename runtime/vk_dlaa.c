@@ -1156,8 +1156,15 @@ static void depth_snapshot(VkExec *ex) {
     VkImageCopy c = {.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, z->level, z->base_layer, 1},
                      .dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1}, .extent = {z->width, z->height, 1}};
     vkCmdCopyImage(ex->cb, z->image, VK_IMAGE_LAYOUT_GENERAL, D.zc, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
-    full_barrier(ex->cb);
-    ex->recorded += 2;
+    // Only the copy's write has to be visible to the passes that read the copy (the upscaler, motion and frame
+    // generation): a transfer-to-all barrier instead of waiting every earlier stage's writes again.
+    VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                           .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT, .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                           .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                           .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT};
+    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+    vkCmdPipelineBarrier2(ex->cb, &di);
+    ex->recorded += 3;
     D.zc_src = z->image;
 }
 

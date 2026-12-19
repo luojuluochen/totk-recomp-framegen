@@ -745,7 +745,7 @@ static const CfgMeta metas[] = {
     // Game
     {"FPS_LIMIT", "60", "30|40|45|60|72|80|90|120|144|display", LIVE},
     {"FPS60", "1", "0|1", LIVE},
-    {"FRAME_QUEUE", "0", "0|1", LIVE},
+    {"FRAME_QUEUE", "1", "0|1", LIVE},
     {"FRAME_GEN", "off", "off|fsr3|dlssg", LIVE},   // the generator; vk_fg.cpp vk_fg_engine maps it
     {"FG_MULT", "1", "1|2|3", LIVE},   // DLSS: generated frames for each drawn one (1 = 2x, 3 = 4x)
     {"REALTIME", "1", "0|1", RESTART},
@@ -834,7 +834,7 @@ static const CfgMeta metas[] = {
     // Advanced: scheduling
     {"ASYNC_PREEMPT", "1", "0|1|2", RESTART},
     {"HOST_CHECKPOINT", "1", "0|1", RESTART},
-    {"REPLAY_ASYNC", "0", "0|1", RESTART},
+    {"REPLAY_ASYNC", "1", "0|1", RESTART},
     {"REPLAY_WORKERS", "0", "0..16", RESTART},
     {"REPLAY_CHUNKS", "0", "0..64", RESTART},
     {"REPLAY_CHUNK_DRAWS", "128", "1..100000", RESTART},
