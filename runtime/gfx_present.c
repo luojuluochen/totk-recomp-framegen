@@ -31,7 +31,12 @@
 #include "vk_sssr.h"
 #include "vk_fg.h"
 
-#define FRAMES 2
+// Blit submission slots. A frame generation group submits up to four blits (three generated pictures and the game's
+// frame) and the swapchain keeps the previous group's pictures on screen; with two slots the third picture of a 3x/4x
+// group waited on the fence of the group's own first blit (the slot wrapped within the group), which blocked the
+// present thread until the GPU finished that blit and then let the GPU run dry. Eight slots cover two 4x groups, so
+// a slot waits only for a blit from two groups ago, already done, and submission never waits on the GPU.
+#define FRAMES 8
 #define MAX_IMAGES 16
 #define VSYNC_NS 1000000000ull
 #define VSYNC_HZ 60

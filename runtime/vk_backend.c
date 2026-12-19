@@ -72,10 +72,12 @@ static int pj_head, pj_n, present_thread;
 // Metroid Prime 4 Recomp fc1e5e1 saw the movie thread held 13 s in nvnTextureWriteTexels that way.
 static uint64_t p_queued, p_done;
 
-// Sleeps on a high-resolution timer to 1 ms before at, then yields until at: the timer alone wakes up to ~0.5 ms late.
+// Sleeps on a high-resolution timer to 600 us before at, then yields until at: the timer alone wakes up to ~0.5 ms late.
 static void wait_until(uint64_t at) {
     uint64_t now = kern_now_ns();
-    if (at > now + 1500000) plat_wait_ns(at - now - 1000000);
+    // The high-resolution timer wakes in about 0.1-0.5 ms; only the last 600 us spin, so the present thread leaves
+    // the core to the game's threads for most of its wait.
+    if (at > now + 800000) plat_wait_ns(at - now - 600000);
     while (kern_now_ns() < at) plat_yield();
 }
 
@@ -164,87 +166,100 @@ static void gpu_wait(uint64_t value) {
     vkWaitSemaphores(c->device, &wi, 1000000000ull);   // (drawn; a second at most)
 }
 
-// The real picture's target time of the next frame generation group on the pacing grid (0: none), the last group's end
-// and the picture count the grid was made for. Cleared when a frame goes out without generated pictures.
+// The real picture's target time of the next frame generation group on the pacing grid (0: none), the last group's
+// end and the picture count the grid was made for. Cleared when a frame goes out without generated pictures.
 static uint64_t pg_grid, pg_last;
-static int pg_n;
-// The spacing between the starts of the last groups (the drawn frame's real cadence, whether the GPU or the grid
-// sets it). The grid advances by the median of the last 16 when that is longer than the frame limit: a scene where
-// the GPU cannot keep the limit runs at the rate it does keep, with the drawn frames evenly on it, and a single
-// hitch is ignored. Cleared on a pause or a frame without a group.
-#define PG_HIST 16
-static uint64_t pg_dt[PG_HIST];
-static int pg_ndt, pg_dti;
-static uint64_t pg_median(void) {
-    uint64_t v[PG_HIST];
-    int m = pg_ndt;
-    for (int i = 0; i < m; i++) v[i] = pg_dt[i];
-    for (int i = 1; i < m; i++) {
-        uint64_t x = v[i];
-        int j = i - 1;
-        while (j >= 0 && v[j] > x) v[j + 1] = v[j], j--;
-        v[j + 1] = x;
-    }
-    return m & 1 ? v[m / 2] : (v[m / 2 - 1] + v[m / 2]) / 2;
-}
+static int pg_n, pg_grid_mode = 1, pg_good;
+// A grid group that ends more than this late means the GPU (or the CPU feeding it) missed the frame limit: fall back
+// to stretching from the frame's finish, which has a step of headroom and never back-pressures the game's threads.
+#define PG_LATE_NS 300000ull
+#define PG_GOOD_GROUPS 20
 
 // The group's presents (all its blits submitted): the generated pictures once the GPU has drawn the frame (gpu: its
-// last submission's value), then the game's frame once its blit is drawn (f). The pictures are paced on a grid: it
-// advances one drawn-frame period per group (the frame limit, frame_step_cap_ns, or the interval the GPU is actually
-// finishing the groups' blits at when that is longer), the generated pictures sit on it one step (period / (count + 1))
-// apart and the game's frame on the group's slot. A frame the GPU finishes early waits for its grid time and one
-// finished late flips its late pictures at once while the ones after them still wait for their grid times, so the
-// frame-to-frame jitter of the GPU work does not move every picture or the drawn frames' cadence (upstream's late
-// frame keeps the next frame's slot, applied to the whole group). A new grid starts one step ahead of the frame's
-// finish, so the GPU's usual finish jitter lands before the first generated picture's grid time and is waited out; a
-// group more than three quarters of a step late (the GPU slowed down) starts a new grid from now.
+// last submission's value), then the game's frame once its blit is drawn (f). Two pacings:
+// - While the GPU keeps the frame limit (frame_step_cap_ns) the pictures sit on a fixed grid that advances one frame
+//   limit per group; the generated pictures are one step (limit / (count + 1)) apart and the game's frame is on the
+//   group's slot. A frame that finishes early waits for its grid time and a late picture flips at once, so the GPU's
+//   per-frame finish jitter does not move the drawn frames' cadence. A new grid starts one step ahead so the usual
+//   finish jitter lands before the first grid time; a group that ends late by more than PG_LATE_NS leaves the grid.
+// - When the GPU misses the limit, the group is paced from the moment its frame is ready, each picture one share
+//   (the smoothed group interval / (count + 1)) later. That group ends a share before the next frame is due, so the
+//   present thread never blocks the render thread on the present queue and the GPU stays fed. After PG_GOOD_GROUPS
+//   groups within 1.5% of the limit the grid takes over again. Unlike a grid whose period adapts to the measured
+//   interval, this fallback can never hold a slow period after the scene got lighter.
 static void present_group(const PresentJob *j, uint64_t gpu, uint64_t f) {
     uint64_t t0 = kern_now_ns();
     gpu_wait(gpu);
     uint64_t t1 = kern_now_ns();
     uint64_t now = kern_now_ns();
     double dt = fs_last_gen ? (double)(now - fs_last_gen) : 0;
+    if (dt > 0 && dt < 1e8) {
+        fs_iv = fs_iv > 0 ? fs_iv + (dt - fs_iv) * 0.1 : dt;
+        fs_last_gen = now;
+    } else {
+        fs_last_gen = now;   // a pause (a menu, a load): start the estimates over
+        fs_iv = 0;
+        pg_grid_mode = 1;
+        pg_good = 0;
+    }
     int n = j->ngen > 0 ? j->ngen : 1;
     uint64_t cap = frame_step_cap_ns();
     if (cap < 2000000 || cap > 200000000ull) cap = 16666667ull;
-    if (!(dt > 0 && dt < 1e8)) {
-        fs_last_gen = now;   // a pause (a menu, a load): start the spacing over
-        pg_ndt = 0;
+    if (pg_grid_mode) {
+        if (fs_iv > (double)cap * 1.04) pg_grid_mode = 0, pg_grid = 0, pg_good = 0;
+    } else if (fs_iv > 0 && fs_iv <= (double)cap * 1.015) {
+        if (++pg_good >= PG_GOOD_GROUPS) pg_grid_mode = 1, pg_good = 0, pg_grid = 0;
     } else {
-        fs_iv = fs_iv > 0 ? fs_iv + (dt - fs_iv) * 0.1 : dt;
-        fs_last_gen = now;
-        pg_dt[pg_dti++ % PG_HIST] = (uint64_t)dt;
-        if (pg_ndt < PG_HIST) pg_ndt++;
+        pg_good = 0;
     }
-    uint64_t period = cap;
-    if (pg_ndt >= 4) {
-        uint64_t m = pg_median();
-        if (m > period) period = m;
-    }
-    if (period < 2000000 || period > 200000000ull) period = cap;
-    uint64_t step = (period + (uint64_t)(n + 1) / 2) / (uint64_t)(n + 1);
-    if (step < 500000) step = 500000;
-    uint64_t gen1 = pg_grid - (uint64_t)n * step;
-    if (!pg_grid || pg_n != n || now - pg_last > 100000000ull || now > gen1 + step * 3 / 4)
-        pg_grid = now + (uint64_t)(n + 1) * step, pg_n = n;
     uint64_t late = 0;
-    for (int k = 0; k < j->ngen; k++) {
-        uint64_t at = pg_grid - (uint64_t)(n - k) * step;
+    if (pg_grid_mode) {
+        uint64_t step = (cap + (uint64_t)(n + 1) / 2) / (uint64_t)(n + 1);
+        if (step < 500000) step = 500000;
+        uint64_t gen1 = pg_grid - (uint64_t)n * step;
+        if (!pg_grid || pg_n != n || now - pg_last > 100000000ull || now > gen1 + step * 3 / 4)
+            pg_grid = now + (uint64_t)(n + 1) * step, pg_n = n;
+        for (int k = 0; k < j->ngen; k++) {
+            uint64_t at = pg_grid - (uint64_t)(n - k) * step;
+            wait_until(at);
+            uint64_t t = kern_now_ns();
+            fs_present(t, k ? FS_GEN : FS_REAL_GEN);
+            vk_present_flip();
+            if (t > at) late += t - at;
+        }
+        gpu_wait(f);
+        uint64_t at = pg_grid;
         wait_until(at);
-        uint64_t t = kern_now_ns();
-        fs_present(t, k ? FS_GEN : FS_REAL_GEN);
+        uint64_t t2 = kern_now_ns();
+        fs_present(t2, FS_GEN_REAL);
         vk_present_flip();
-        if (t > at) late += t - at;
+        if (t2 > at) late += t2 - at;
+        pg_grid += cap;
+        pg_last = kern_now_ns();
+        if (late > PG_LATE_NS) {
+            pg_grid_mode = 0, pg_grid = 0, pg_good = 0;
+            if (dt > (double)cap) fs_iv = dt;   // the frame spacing already shows the slower rate
+        }
+    } else {
+        pg_grid = 0;
+        uint64_t base = now;
+        double step = fs_iv > 0 ? fs_iv / (double)(n + 1) : 0;
+        for (int k = 0; k < j->ngen; k++) {
+            uint64_t at = base + (uint64_t)(step * k);
+            if (step > 0) wait_until(at);
+            uint64_t t = kern_now_ns();
+            fs_present(t, k ? FS_GEN : FS_REAL_GEN);
+            vk_present_flip();
+            if (step > 0 && t > at) late += t - at;
+        }
+        gpu_wait(f);
+        uint64_t at = base + (uint64_t)(step * j->ngen);
+        if (step > 0) wait_until(at);
+        uint64_t t2 = kern_now_ns();
+        fs_present(t2, FS_GEN_REAL);
+        vk_present_flip();
+        if (step > 0 && t2 > at) late += t2 - at;
     }
-    gpu_wait(f);
-    uint64_t at = pg_grid;
-    wait_until(at);
-    uint64_t t2 = kern_now_ns();
-    fs_present(t2, FS_GEN_REAL);
-    vk_present_flip();
-    if (t2 > at) late += t2 - at;
-    pg_grid += period;
-    pg_last = kern_now_ns();
     fs_win.gpu_wait += (t1 - t0) / 1e6, fs_run.gpu_wait += (t1 - t0) / 1e6;
     fs_win.late += (double)late / 1e6, fs_run.late += (double)late / 1e6;
 }
@@ -387,10 +402,7 @@ static void present_main(void *arg) {
             fs_present(kern_now_ns(), FS_ALL);
         }
         // (frame generation's group was presented by present_group, or the fallback presented the game's frame alone)
-        if (!group) {   // a frame without its group breaks the grid: the next group starts a new one
-            pg_grid = 0;
-            pg_ndt = 0;
-        }
+        if (!group) pg_grid = 0;   // a frame without its group breaks the grid: the next group starts a new one
         uint64_t t1 = kern_now_ns();
         if (!group && !j.ngen) vk_present_flip();
         if (pn) __atomic_store_n(&pt[pn % PT_N].flip, kern_now_ns(), __ATOMIC_RELEASE);
