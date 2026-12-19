@@ -169,9 +169,10 @@ static struct {
     uint32_t iw, ih;
     VkFormat ifmt, ofmt;            // hl's and out's formats
     bool iconv;                     // cur exists
-    Img hl_srgb, hl[FG_RING], out[FG_RING][3];
-    VkImageView hl_srgb_view;       // hl_srgb as hudless_draw's colour attachment
-    VkFormat hl_srgb_fmt;           // its format: the window texture's format's sRGB twin
+    Img hl[FG_RING], out[FG_RING][3];
+    Img hl_fallback;                // only when hudless_draw's pipeline cannot be made: a blit target for the HUD-less copy
+    VkImageView hl_dst_view[FG_RING];   // hl[i] as hudless_draw's colour attachment (its sRGB view)
+    VkFormat hl_srgb_fmt;           // that view's format: the window texture's format's sRGB twin
     Img cur;                        // HDR, a float picture the SDK cannot take as it is: its RGBA16F copy with the HUD
     // timing
     VkQueryPool qp;
@@ -262,7 +263,7 @@ static void cpu_log(const char *what, uint64_t from);
 // hudless_draw's pipeline (made at the first HUD-less copy; failed: the blit does the copy)
 static struct {
     bool tried, ok;
-    VkFormat fmt;       // hl_srgb_view's format (the attachment's; the window texture's sRGB twin)
+    VkFormat fmt;       // hl_dst_view's format (the attachment's; the window texture's sRGB twin)
     PFN_vkCmdPushDescriptorSetKHR push;
     VkDescriptorSetLayout dsl;
     VkPipelineLayout layout;
@@ -285,9 +286,9 @@ extern "C" void vk_fg_release(void) {
     if (g.live) rt_log("fg: frame generation contexts released");
     if (g.dlssg) vk_dlssg_release();
     sdk_destroy();
-    if (g.hl_srgb_view) vkDestroyImageView(c->device, g.hl_srgb_view, NULL);
-    img_free(c, &g.hl_srgb), img_free(c, &g.cur);
+    img_free(c, &g.hl_fallback), img_free(c, &g.cur);
     for (int i = 0; i < FG_RING; i++) {
+        if (g.hl_dst_view[i]) vkDestroyImageView(c->device, g.hl_dst_view[i], NULL);
         img_free(c, &g.hl[i]);
         for (int j = 0; j < 3; j++) img_free(c, &g.out[i][j]);
     }
@@ -570,9 +571,10 @@ static void full_barrier(VkCommandBuffer cb) {
     vkCmdPipelineBarrier2(cb, &di);
 }
 
-static bool img_make(VkCtx *c, VkCommandBuffer cb, Img *m, uint32_t w, uint32_t h, VkFormat f, VkImageUsageFlags u) {
+static bool img_make(VkCtx *c, VkCommandBuffer cb, Img *m, uint32_t w, uint32_t h, VkFormat f, VkImageUsageFlags u,
+                     VkImageCreateFlags fl) {
     VkImageCreateInfo ii = {};
-    ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, ii.imageType = VK_IMAGE_TYPE_2D, ii.format = f;
+    ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, ii.flags = fl, ii.imageType = VK_IMAGE_TYPE_2D, ii.format = f;
     ii.extent = {w, h, 1}, ii.mipLevels = 1, ii.arrayLayers = 1, ii.samples = VK_SAMPLE_COUNT_1_BIT;
     ii.tiling = VK_IMAGE_TILING_OPTIMAL, ii.usage = u, ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     VmaAllocationCreateInfo ai = {};
@@ -601,8 +603,10 @@ static bool img_make_view(VkCtx *c, Img *m, VkFormat f) {
 
 // The HUD-less copies and the generated frames at w x h, two of each (the present of the frame before may still read
 // the other pair). Another size or format: the old ones go once every present and submission before is done.
-// hl_fmt RGBA8 UNORM: the window texture's bytes, through hl_srgb. A float hl_fmt (HDR): the float picture's values,
-// the generated frame in RGBA16F (the SDK keeps a weight in the output's alpha between its passes, so a format without
+// hl_fmt RGBA8 UNORM: the window texture's bytes. The HUD-less draw renders into an sRGB view of hl[i] itself (the
+// image is made with VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT), so its colour output sRGB-encodes into the bytes NGX reads
+// and no separate sRGB image and full-frame copy are needed. A float hl_fmt (HDR): the float picture's values, the
+// generated frame in RGBA16F (the SDK keeps a weight in the output's alpha between its passes, so a format without
 // alpha will not do), and with conv the image for the float picture's RGBA16F copy.
 static bool images_for(VkCommandBuffer cb, uint32_t w, uint32_t h, VkFormat hl_fmt, bool conv) {
     if (g.hl[0].img && g.iw == w && g.ih == h && g.ifmt == hl_fmt && g.iconv == conv) return true;
@@ -615,37 +619,39 @@ static bool images_for(VkCommandBuffer cb, uint32_t w, uint32_t h, VkFormat hl_f
         for (int i = 0; i < 3; i++) g.show_out[i] = VK_NULL_HANDLE;
         g.show_hl = VK_NULL_HANDLE, g.show_n = 0;
     }
-    if (g.hl_srgb_view) vkDestroyImageView(c->device, g.hl_srgb_view, NULL), g.hl_srgb_view = VK_NULL_HANDLE;
-    img_free(c, &g.hl_srgb), img_free(c, &g.cur);
+    img_free(c, &g.hl_fallback), img_free(c, &g.cur);
     for (int i = 0; i < FG_RING; i++) {
+        if (g.hl_dst_view[i]) vkDestroyImageView(c->device, g.hl_dst_view[i], NULL), g.hl_dst_view[i] = VK_NULL_HANDLE;
         img_free(c, &g.hl[i]);
         for (int j = 0; j < 3; j++) img_free(c, &g.out[i][j]);
     }
     const VkImageUsageFlags t = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     bool hdr = is_float(hl_fmt);
     // NGX's generated pictures take the window texture's bytes: its UNORM format (RGBA8 for FSR 3, which writes an
-    // RGBA8 image itself). The HUD-less copy is made through the format's sRGB twin, so its bytes are the window
-    // texture's wherever the HUD is not. hudless_draw draws it (COLOR_ATTACHMENT); without its view the blit copies.
+    // RGBA8 image itself). The HUD-less draw's sRGB view encodes into the same bytes the window texture has wherever
+    // the HUD is not; without a view the blit into hl_fallback and the copy cover it.
     VkFormat out_fmt = hdr ? VK_FORMAT_R16G16B16A16_SFLOAT : g.dlssg ? hl_fmt : VK_FORMAT_R8G8B8A8_UNORM;
     VkFormat srgb_fmt = hl_fmt == VK_FORMAT_B8G8R8A8_UNORM ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_R8G8B8A8_SRGB;
     int nout = g.dlssg ? 3 : 1;
-    bool ok = hdr || img_make(c, cb, &g.hl_srgb, w, h, srgb_fmt, t | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
-    if (ok && !hdr) {   // (no view: hudless_draw falls back to the blit)
-        VkImageViewCreateInfo vi = {};
-        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, vi.image = g.hl_srgb.img;
-        vi.viewType = VK_IMAGE_VIEW_TYPE_2D, vi.format = srgb_fmt;
-        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        if (vkCreateImageView(c->device, &vi, NULL, &g.hl_srgb_view) != VK_SUCCESS) g.hl_srgb_view = VK_NULL_HANDLE;
-        g.hl_srgb_fmt = srgb_fmt;
+    bool ok = true;
+    if (!hdr) g.hl_srgb_fmt = srgb_fmt;
+    if (ok && conv) ok = img_make(c, cb, &g.cur, w, h, VK_FORMAT_R16G16B16A16_SFLOAT, t | VK_IMAGE_USAGE_SAMPLED_BIT, 0);
+    VkImageUsageFlags hu = t | VK_IMAGE_USAGE_SAMPLED_BIT | (hdr ? 0 : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+    for (int i = 0; i < FG_RING && ok; i++) {
+        ok = img_make(c, cb, &g.hl[i], w, h, hl_fmt, hu, hdr ? 0 : VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) &&
+             img_make_view(c, &g.hl[i], hl_fmt);
+        if (ok && !hdr) {
+            VkImageViewCreateInfo vi = {};
+            vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, vi.image = g.hl[i].img;
+            vi.viewType = VK_IMAGE_VIEW_TYPE_2D, vi.format = srgb_fmt;
+            vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            if (vkCreateImageView(c->device, &vi, NULL, &g.hl_dst_view[i]) != VK_SUCCESS) g.hl_dst_view[i] = VK_NULL_HANDLE;
+        }
     }
-    if (ok && conv) ok = img_make(c, cb, &g.cur, w, h, VK_FORMAT_R16G16B16A16_SFLOAT, t | VK_IMAGE_USAGE_SAMPLED_BIT);
     VkImageUsageFlags u = t | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
     for (int i = 0; i < FG_RING && ok; i++)
-        ok = img_make(c, cb, &g.hl[i], w, h, hl_fmt, t | VK_IMAGE_USAGE_SAMPLED_BIT) &&
-             img_make_view(c, &g.hl[i], hl_fmt);
-    for (int i = 0; i < FG_RING && ok; i++)
         for (int j = 0; j < nout && ok; j++) {
-            ok = img_make(c, cb, &g.out[i][j], w, h, out_fmt, u) && img_make_view(c, &g.out[i][j], out_fmt);
+            ok = img_make(c, cb, &g.out[i][j], w, h, out_fmt, u, 0) && img_make_view(c, &g.out[i][j], out_fmt);
         }
     if (!ok) {
         rt_log("fg: no memory for the %ux%u pictures: frame generation off for this run", w, h);
@@ -992,20 +998,20 @@ static bool hudless_pipeline(VkCtx *c, VkFormat fmt) {
     return hd.ok = true;
 }
 
-// The picture before the HUD into hl_srgb by a draw: the colour output's sRGB encode is the one the game's last draw
-// into the window texture goes through (see step 2 at the top). A view of the picture per frame, destroyed once the
-// GPU is past this submission (its image may go between frames).
+// The picture before the HUD into dst (the sRGB view of hl[k]) by a draw: the colour output's sRGB encode is the one
+// the game's last draw into the window texture goes through (see step 2 at the top). A view of the picture per frame,
+// destroyed once the GPU is past this submission (its image may go between frames).
 static bool hudless_draw(VkCommandBuffer cb, VkImage src, VkFormat fmt, uint32_t level, uint32_t layer, uint32_t w,
-                         uint32_t h) {
+                         uint32_t h, VkImageView dst) {
     VkCtx *c = vk_ctx();
-    if (!g.hl_srgb_view || !hudless_pipeline(c, g.hl_srgb_fmt)) return false;
+    if (!dst || !hudless_pipeline(c, g.hl_srgb_fmt)) return false;
     VkImageViewCreateInfo vi = {};
     vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, vi.image = src, vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
     vi.format = fmt, vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, level, 1, layer, 1};
     VkImageView sv = VK_NULL_HANDLE;
     if (vkCreateImageView(c->device, &vi, NULL, &sv) != VK_SUCCESS) return false;
     VkRenderingAttachmentInfo ca = {};
-    ca.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, ca.imageView = g.hl_srgb_view;
+    ca.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, ca.imageView = dst;
     ca.imageLayout = VK_IMAGE_LAYOUT_GENERAL, ca.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     VkRenderingInfo ri = {};
@@ -1036,8 +1042,15 @@ extern "C" int vk_fg_hudless(VkCommandBuffer cb, VkImage src, VkFormat fmt, uint
     if (!images_for(cb, w, h, hf, hdr && hf != fmt)) return 0;
     vk_fg_mark(cb, FG_T_HL0);
     if (!hdr) {
-        if (!hudless_draw(cb, src, fmt, level, layer, w, h)) blit_whole(cb, src, level, layer, g.hl_srgb.img, w, h);
-        copy_whole(cb, g.hl_srgb.img, 0, 0, g.hl[g.k].img, w, h);
+        if (!hudless_draw(cb, src, fmt, level, layer, w, h, g.hl_dst_view[g.k])) {
+            VkCtx *c = vk_ctx();
+            if (!g.hl_fallback.img) {
+                const VkImageUsageFlags t = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+                if (!img_make(c, cb, &g.hl_fallback, w, h, g.hl_srgb_fmt, t, 0)) return 0;
+            }
+            blit_whole(cb, src, level, layer, g.hl_fallback.img, w, h);
+            copy_whole(cb, g.hl_fallback.img, 0, 0, g.hl[g.k].img, w, h);
+        }
     } else if (hf == fmt) {
         copy_whole(cb, src, level, layer, g.hl[g.k].img, w, h);
     } else {
