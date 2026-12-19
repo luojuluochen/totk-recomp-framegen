@@ -119,6 +119,7 @@ struct Img {
 };
 
 #define TSLOTS 8u           // frames of timestamps in flight: a slot is read when it comes round again
+#define FG_RING 3           // picture slots: the present queue (vk_backend.c PJ_Q + the one generating)
 #define CPU_RING 65536u     // frames of replay-thread times kept for the median and p99
 #define LOG_EVERY 600u      // generated frames between two summary lines
 
@@ -168,7 +169,7 @@ static struct {
     uint32_t iw, ih;
     VkFormat ifmt, ofmt;            // hl's and out's formats
     bool iconv;                     // cur exists
-    Img hl_srgb, hl[2], out[2][3];
+    Img hl_srgb, hl[FG_RING], out[FG_RING][3];
     VkImageView hl_srgb_view;       // hl_srgb as hudless_draw's colour attachment
     VkFormat hl_srgb_fmt;           // its format: the window texture's format's sRGB twin
     Img cur;                        // HDR, a float picture the SDK cannot take as it is: its RGBA16F copy with the HUD
@@ -286,7 +287,7 @@ extern "C" void vk_fg_release(void) {
     sdk_destroy();
     if (g.hl_srgb_view) vkDestroyImageView(c->device, g.hl_srgb_view, NULL);
     img_free(c, &g.hl_srgb), img_free(c, &g.cur);
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < FG_RING; i++) {
         img_free(c, &g.hl[i]);
         for (int j = 0; j < 3; j++) img_free(c, &g.out[i][j]);
     }
@@ -616,7 +617,7 @@ static bool images_for(VkCommandBuffer cb, uint32_t w, uint32_t h, VkFormat hl_f
     }
     if (g.hl_srgb_view) vkDestroyImageView(c->device, g.hl_srgb_view, NULL), g.hl_srgb_view = VK_NULL_HANDLE;
     img_free(c, &g.hl_srgb), img_free(c, &g.cur);
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < FG_RING; i++) {
         img_free(c, &g.hl[i]);
         for (int j = 0; j < 3; j++) img_free(c, &g.out[i][j]);
     }
@@ -639,10 +640,10 @@ static bool images_for(VkCommandBuffer cb, uint32_t w, uint32_t h, VkFormat hl_f
     }
     if (ok && conv) ok = img_make(c, cb, &g.cur, w, h, VK_FORMAT_R16G16B16A16_SFLOAT, t | VK_IMAGE_USAGE_SAMPLED_BIT);
     VkImageUsageFlags u = t | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
-    for (int i = 0; i < 2 && ok; i++)
+    for (int i = 0; i < FG_RING && ok; i++)
         ok = img_make(c, cb, &g.hl[i], w, h, hl_fmt, t | VK_IMAGE_USAGE_SAMPLED_BIT) &&
              img_make_view(c, &g.hl[i], hl_fmt);
-    for (int i = 0; i < 2 && ok; i++)
+    for (int i = 0; i < FG_RING && ok; i++)
         for (int j = 0; j < nout && ok; j++) {
             ok = img_make(c, cb, &g.out[i][j], w, h, out_fmt, u) && img_make_view(c, &g.out[i][j], out_fmt);
         }
@@ -1476,7 +1477,7 @@ extern "C" void vk_fg_frame(void) {
     for (int i = 0; i < 3; i++) g.show_out[i] = i < g.show_n ? g.out[g.k][i].img : VK_NULL_HANDLE;
     g.show_win = g.gen_ok ? g.gen_win : VK_NULL_HANDLE;
     g.show_hl = g.hl_ok ? g.hl[g.k].img : VK_NULL_HANDLE;
-    if (g.hl_ok) g.k ^= 1;
+    if (g.hl_ok) g.k = (g.k + 1) % FG_RING;
     g.chain = g.gen_ok;   // a frame without a generated picture breaks the chain: the next one starts over
     g.prepared = g.hl_ok = g.gen_ok = g.hl_hdr = false;
     g.gen_n = 0;

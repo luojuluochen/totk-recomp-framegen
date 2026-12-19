@@ -58,8 +58,14 @@ typedef struct { VkImage image, gen[3]; VkFormat format, gen_format; int ngen; i
 
 static PlatMutex pl = PLAT_MUTEX_INIT;
 static PlatCond pcv = PLAT_COND_INIT;   // job queued, job taken, job submitted
-static PresentJob job;
-static int pending, present_thread;
+// A small queue of presents between the replay thread and the present thread. The present thread sleeps on the
+// pacing grid of a frame generation group while the GPU and the replay go on with the next frames; with one waiting
+// job the replay blocked behind the present thread's sleep and the drawn rate followed the presentation instead of
+// the GPU. The frame generation pictures keep as many slots (vk_fg.cpp's FG_RING), so a delayed group's images are
+// not overwritten by the frames generated after it.
+#define PJ_Q 2
+static PresentJob pjq[PJ_Q];
+static int pj_head, pj_n, present_thread;
 // Presents queued and presents whose blit was submitted, under pl. vk_present_drain waits for the count queued when it
 // was called: a wait for no present pending or being blitted starved while another thread keeps the slot filled (the next
 // present queued during each blit), and its callers are game threads (pool and texture teardown, texel writes).
@@ -158,9 +164,21 @@ static void gpu_wait(uint64_t value) {
     vkWaitSemaphores(c->device, &wi, 1000000000ull);   // (drawn; a second at most)
 }
 
+// The real picture's target time of the next frame generation group on the pacing grid (0: none), the last group's end
+// and the picture count the grid was made for. Cleared when a frame goes out without generated pictures.
+static uint64_t pg_grid, pg_last;
+static int pg_n, pg_grid_mode = 1;
+
 // The group's presents (all its blits submitted): the generated pictures once the GPU has drawn the frame (gpu: its
-// last submission's value) and the pacer's time has come, each a share of the interval between generated groups
-// later, then the game's frame once its blit is drawn (f) and one share after the last generated picture.
+// last submission's value), then the game's frame once its blit is drawn (f). While the GPU keeps the frame limit
+// (the smoothed drawn interval is within 5% of it) the pictures are paced on a grid: it advances one drawn interval
+// per group, the generated pictures sit on it one step (interval / (count + 1)) apart and the game's frame on the
+// group's slot. A frame the GPU finishes early waits for its grid time and one finished late flips its late pictures
+// at once while the ones after them still wait for their grid times, so the frame-to-frame jitter of the GPU work no
+// longer moves every picture (upstream's late frame keeps the next frame's slot, applied to the whole group). A group
+// more than half a step late starts a new grid from now. When the GPU cannot keep the limit (drawn slower than the
+// limit: heavy scenes, 4x at 4K) the group is paced as before - from the moment the frame is ready, each picture one
+// equal share of the measured interval later - where every interval stays equal instead of opening a gap at the end.
 static void present_group(const PresentJob *j, uint64_t gpu, uint64_t f) {
     uint64_t t0 = kern_now_ns();
     gpu_wait(gpu);
@@ -169,31 +187,70 @@ static void present_group(const PresentJob *j, uint64_t gpu, uint64_t f) {
     double dt = fs_last_gen ? (double)(now - fs_last_gen) : 0;
     if (dt > 0 && dt < 1e8) fs_iv = fs_iv > 0 ? fs_iv + (dt - fs_iv) * 0.1 : dt;
     fs_last_gen = now;
-    // As Savage Wind's present_wait_turn: the first generated picture goes as soon as the GPU has drawn the frame,
-    // and every later picture (the other generated ones, then the game's frame) waits for its share of the measured
-    // group interval, pos / (count + 1). The group starts when the GPU is done, not at the pacer's display slot: the
-    // slot can be earlier or later than the drawn frame, and spacing from it left a gap after the game's frame.
     int n = j->ngen > 0 ? j->ngen : 1;
-    uint64_t base = now;
-    double step = fs_iv > 0 ? fs_iv / (double)(n + 1) : 0;
-    uint64_t late = 0;
-    for (int k = 0; k < j->ngen; k++) {
-        uint64_t at = base + (uint64_t)(step * k);
-        if (step > 0) wait_until(at);
-        uint64_t t = kern_now_ns();
-        fs_present(t, k ? FS_GEN : FS_REAL_GEN);
-        vk_present_flip();
-        if (step > 0 && t > at) late += t - at;
+    uint64_t cap = frame_step_cap_ns();
+    if (cap < 2000000 || cap > 200000000ull) cap = 16666667ull;
+    if (pg_grid_mode) {
+        if (fs_iv > (double)cap * 1.05) pg_grid_mode = 0;
+    } else if (fs_iv > 0 && fs_iv <= (double)cap * 1.02) {
+        pg_grid_mode = 1;
     }
-    gpu_wait(f);
-    uint64_t at = base + (uint64_t)(step * j->ngen);
-    if (step > 0) wait_until(at);
-    uint64_t t2 = kern_now_ns();
-    fs_present(t2, FS_GEN_REAL);
-    vk_present_flip();
+    uint64_t late = 0;
+    uint64_t t2;
+    if (pg_grid_mode) {
+        uint64_t period = fs_iv > 0 ? (uint64_t)(fs_iv + 0.5) : cap;
+        if (period < cap) period = cap;
+        if (period > cap * 102 / 100) period = cap * 102 / 100;
+        uint64_t step = (period + (uint64_t)(n + 1) / 2) / (uint64_t)(n + 1);
+        if (step < 500000) step = 500000;
+        uint64_t gen1 = pg_grid - (uint64_t)n * step;
+        // A new grid starts half a step ahead: the GPU's frame-to-frame finish jitter up to half a step then lands
+        // before the first generated picture's grid time and is waited out, instead of arriving late and squeezing
+        // the first gap. The whole group still fits in one frame period with a little room to spare.
+        if (!pg_grid || pg_n != n || now - pg_last > 100000000ull || now > gen1 + step * 3 / 4)
+            pg_grid = now + (uint64_t)n * step + step / 2, pg_n = n;
+        for (int k = 0; k < j->ngen; k++) {
+            uint64_t at = pg_grid - (uint64_t)(n - k) * step;
+            wait_until(at);
+            uint64_t t = kern_now_ns();
+            fs_present(t, k ? FS_GEN : FS_REAL_GEN);
+            vk_present_flip();
+            if (t > at) late += t - at;
+        }
+        gpu_wait(f);
+        uint64_t at = pg_grid;
+        wait_until(at);
+        t2 = kern_now_ns();
+        fs_present(t2, FS_GEN_REAL);
+        vk_present_flip();
+        if (t2 > at) late += t2 - at;
+        pg_grid += period;
+        pg_last = kern_now_ns();
+    } else {
+        pg_grid = 0;
+        // As Savage Wind's present_wait_turn: the first generated picture goes as soon as the GPU has drawn the
+        // frame, and every later picture (the other generated ones, then the game's frame) waits for its share of
+        // the measured group interval, pos / (count + 1).
+        uint64_t base = now;
+        double step = fs_iv > 0 ? fs_iv / (double)(n + 1) : 0;
+        for (int k = 0; k < j->ngen; k++) {
+            uint64_t at = base + (uint64_t)(step * k);
+            if (step > 0) wait_until(at);
+            uint64_t t = kern_now_ns();
+            fs_present(t, k ? FS_GEN : FS_REAL_GEN);
+            vk_present_flip();
+            if (step > 0 && t > at) late += t - at;
+        }
+        gpu_wait(f);
+        uint64_t at = base + (uint64_t)(step * j->ngen);
+        if (step > 0) wait_until(at);
+        t2 = kern_now_ns();
+        fs_present(t2, FS_GEN_REAL);
+        vk_present_flip();
+        if (step > 0 && t2 > at) late += t2 - at;
+    }
     fs_win.gpu_wait += (t1 - t0) / 1e6, fs_run.gpu_wait += (t1 - t0) / 1e6;
     fs_win.late += (double)late / 1e6, fs_run.late += (double)late / 1e6;
-    if (step > 0 && t2 > at) fs_win.late += (t2 - at) / 1e6, fs_run.late += (t2 - at) / 1e6;
 }
 
 // ---- Present timing (TOTK_TRACE=perf): one line per PT_EVERY presents. Per present: the game's present call (queued),
@@ -284,9 +341,10 @@ static void present_main(void *arg) {
     int ready_mode = rt_knob("PRESENT_READY", "0");
     plat_mutex_lock(&pl);
     for (;;) {
-        while (!pending) plat_cond_wait(&pcv, &pl);
-        PresentJob j = job;
-        pending = 0;
+        while (!pj_n) plat_cond_wait(&pcv, &pl);
+        PresentJob j = pjq[pj_head];
+        pj_head = (pj_head + 1) % PJ_Q;
+        pj_n--;
         plat_cond_broadcast(&pcv);
         plat_mutex_unlock(&pl);
         if (flight_on) vk_thumbs_frame(j.frame);
@@ -333,6 +391,7 @@ static void present_main(void *arg) {
             fs_present(kern_now_ns(), FS_ALL);
         }
         // (frame generation's group was presented by present_group, or the fallback presented the game's frame alone)
+        if (!group) pg_grid = 0;   // a frame without its group breaks the grid: the next group starts a new one
         uint64_t t1 = kern_now_ns();
         if (!group && !j.ngen) vk_present_flip();
         if (pn) __atomic_store_n(&pt[pn % PT_N].flip, kern_now_ns(), __ATOMIC_RELEASE);
@@ -406,9 +465,9 @@ static void present_image(const tex_t *t, const int crop[4], uint64_t at_ns, uin
         if (!plat_thread_spawn(present_main, NULL, "vk present", 0)) rt_fatal("vk: cannot start the present thread");
         present_thread = 1;
     }
-    while (pending) plat_cond_wait(&pcv, &pl);   // one present in waiting at most
-    job = j;
-    pending = 1;
+    while (pj_n >= PJ_Q) plat_cond_wait(&pcv, &pl);
+    pjq[(pj_head + pj_n) % PJ_Q] = j;
+    pj_n++;
     p_queued++;
     plat_cond_broadcast(&pcv);
     plat_mutex_unlock(&pl);
