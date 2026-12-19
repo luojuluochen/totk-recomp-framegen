@@ -864,7 +864,7 @@ static const CfgMeta metas[] = {
     {"MIRROR_LAZY", "0", "0|1|count|poison", RESTART},
     {"TEX_ALIAS", "1", "0|1", RESTART},
     {"TEX_VRAM_PRESSURE", "90", "0..100", RESTART},
-    {"TEX_RELEASED_MIB", "256", "0..65536", RESTART},
+    {"TEX_RELEASED_MIB", "1024", "0..65536", RESTART},
     {"TEX_RAW", "1", "0|1", RESTART},
     {"TEX_BLOCK_MIB", "64", "0..1024", RESTART},
     {"VMA_BLOCK_MIB", "64", "0..1024", RESTART},

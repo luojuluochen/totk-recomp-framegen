@@ -6,11 +6,14 @@
 // values nothing is recorded and the present is what it was. Design and preset values: STS78721's colour profiles
 // (issue #136).
 //
-// One compute pass (shaders/color_grade.comp) reads the crop rectangle of the game's image and writes an RGBA16F image
-// of its size, which present_image then hands to FSR or the blit in place of the game's image. The HUD is part of that
-// picture and is adjusted with it; the in-game menu is drawn later, straight into the swapchain image, and is not.
-// The source view of slot s is destroyed when slot s records again (present_image has waited for that slot's fence);
-// the output image is shared by all slots, and each frame's first barrier orders it after the previous frame's reads.
+// One compute pass (shaders/color_grade.comp) reads the crop rectangle of the game's image and writes an RGBA8 image
+// of its size, which present_image then hands to FSR or the blit in place of the game's image. The output is the
+// final 8-bit picture's depth already (the shader clamps to 0..1), so half the memory traffic of an RGBA16F
+// intermediate and a third of its video memory. The HUD is part of that picture and is adjusted with it; the in-game
+// menu is drawn later, straight into the swapchain image, and is not. The source view of slot s is reused while the
+// slot sees the same source image and format, and is destroyed when slot s records another (present_image has waited
+// for that slot's fence); the output image is shared by all slots, and each frame's first barrier orders it after the
+// previous frame's reads.
 #include "vk.h"
 
 #include <string.h>
@@ -28,11 +31,13 @@ static struct {
     VkPipelineLayout layout;
     VkPipeline pipe;
     VkSampler sampler;
-    VkImage img;                   // the adjusted picture, RGBA16F at the crop size
+    VkImage img;                   // the adjusted picture, RGBA8 at the crop size
     VmaAllocation alloc;
     VkImageView view;
     uint32_t w, h;
     VkImageView src_view[SLOTS];   // the source view each slot's last frame read
+    VkImage src_img[SLOTS];        // the image and format that view was made for
+    VkFormat src_fmt[SLOTS];
     unsigned seen;                 // cfg_version the values below were read at
     float adj[6];                  // brightness (added), contrast, saturation, gamma, green/magenta tint, fog
 } C = {.seen = ~0u};
@@ -93,7 +98,7 @@ static int ensure_image(VkCtx *c, uint32_t w, uint32_t h) {
     vk_queue_unlock();
     free_image(c);
     VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
-                            .format = VK_FORMAT_R16G16B16A16_SFLOAT, .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1,
+                            .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1,
                             .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
                             .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
@@ -102,7 +107,7 @@ static int ensure_image(VkCtx *c, uint32_t w, uint32_t h) {
         return 0;
     }
     VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = C.img,
-                                .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+                                .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
                                 .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
     if (vkCreateImageView(c->device, &vi, NULL, &C.view) != VK_SUCCESS) {
         C.view = VK_NULL_HANDLE;
@@ -147,13 +152,16 @@ VkImage vk_color_record(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat
     if (!C.tried) init(c);
     if (!C.ok || !ensure_image(c, (uint32_t)crop[2], (uint32_t)crop[3])) return VK_NULL_HANDLE;
     slot %= SLOTS;
-    if (C.src_view[slot]) vkDestroyImageView(c->device, C.src_view[slot], NULL);
-    VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = src,
-                                .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = fmt,
-                                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-    if (vkCreateImageView(c->device, &vi, NULL, &C.src_view[slot]) != VK_SUCCESS) {
-        C.src_view[slot] = VK_NULL_HANDLE;
-        return VK_NULL_HANDLE;
+    if (!C.src_view[slot] || C.src_img[slot] != src || C.src_fmt[slot] != fmt) {
+        if (C.src_view[slot]) vkDestroyImageView(c->device, C.src_view[slot], NULL);
+        C.src_view[slot] = VK_NULL_HANDLE, C.src_img[slot] = src, C.src_fmt[slot] = fmt;
+        VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = src,
+                                    .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = fmt,
+                                    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        if (vkCreateImageView(c->device, &vi, NULL, &C.src_view[slot]) != VK_SUCCESS) {
+            C.src_view[slot] = VK_NULL_HANDLE;
+            return VK_NULL_HANDLE;
+        }
     }
     const VkPipelineStageFlags2 CS = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, ALL = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
     // the game's writes to src are visible; last frame's reads of the output are done (UNDEFINED: its old content goes)

@@ -708,7 +708,7 @@ static void destroy_tex(Tex *e) {
 // finalizes and initializes transient textures every frame, so a released entry is mostly taken back within frames.
 // Dropping all of them at once when the count passed 4096 destroyed thousands of images in one frame: 333-422 ms
 // frames every 40-50 s on a GTX 1050 Ti, then the textures still in use were created and uploaded again.
-#define RELEASED_MAX 2048
+#define RELEASED_MAX 4096
 static void sweep_released(void) {
     while (nreleased > RELEASED_MAX && rel_head) destroy_tex(rel_head);
 }
@@ -729,7 +729,7 @@ static void sweep_released(void) {
 // image: dropping one that was merely old brought the texture back empty (black flashes in a Depths boss fight, ~170
 // "left uninitialised" aliases a minute).
 //
-// TOTK_TEX_RELEASED_MIB (default 256; 0 = no cap): the same drops run while the released entries hold more own memory than
+// TOTK_TEX_RELEASED_MIB (default 1024; 0 = no byte cap): the same drops run while the released entries hold more own memory than
 // that, under pressure or not. A 10-minute field run on the RX 9070 kept 818 MiB of them, 730 MiB with their storage
 // taken by a later texture, while 23579 of 23660 take-backs came within a second and none after 120 s. With the
 // cap the same route ended with 216 MiB of them, 1.1 GB less process commit and 1 GB less in VMA blocks; 15 dropped
@@ -849,7 +849,7 @@ static void sweep_pressure(void) {   // tex_lock held
         vram_pressure = s && *s ? atoi(s) : 90;
         if (vram_pressure < 0 || vram_pressure > 100) vram_pressure = 90;
         const char *m = cfg_get("TOTK_TEX_RELEASED_MIB");
-        released_cap = (m && *m ? strtoull(m, NULL, 10) : 256) << 20;
+        released_cap = (m && *m ? strtoull(m, NULL, 10) : 1024) << 20;
         rt_log("vk: released textures under VRAM pressure: %s%d%%; above %llu MiB of them: %s (TOTK_TEX_RELEASED_MIB)",
                vram_pressure ? "dropped above " : "off", vram_pressure, (unsigned long long)(released_cap >> 20),
                released_cap ? "dropped" : "no cap");

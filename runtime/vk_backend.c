@@ -72,12 +72,11 @@ static int pj_head, pj_n, present_thread;
 // Metroid Prime 4 Recomp fc1e5e1 saw the movie thread held 13 s in nvnTextureWriteTexels that way.
 static uint64_t p_queued, p_done, p_present_value;
 
-// Sleeps on a high-resolution timer to 600 us before at, then yields until at: the timer alone wakes up to ~0.5 ms late.
+// Sleeps on a high-resolution timer to 1 ms before at, then yields until at: the timer alone wakes up to ~0.5 ms late,
+// and the wider spin keeps a late timer wake from missing a display slot (the replay runs on its own thread now).
 static void wait_until(uint64_t at) {
     uint64_t now = kern_now_ns();
-    // The high-resolution timer wakes in about 0.1-0.5 ms; only the last 600 us spin, so the present thread leaves
-    // the core to the game's threads for most of its wait.
-    if (at > now + 800000) plat_wait_ns(at - now - 600000);
+    if (at > now + 1500000) plat_wait_ns(at - now - 1000000);
     while (kern_now_ns() < at) plat_yield();
 }
 
@@ -348,6 +347,7 @@ static void pt_done(void *arg) {
 static void present_main(void *arg) {
     (void)arg;
     perf_core_thread(PCORE_PRESENT);
+    plat_thread_priority(PLAT_PRIO_ABOVE_NORMAL);   // display slots are deadline work, above the game's normal-priority threads
     uint64_t last = 0, last_queued = 0;
     int ready_mode = rt_knob("PRESENT_READY", "0");
     plat_mutex_lock(&pl);
