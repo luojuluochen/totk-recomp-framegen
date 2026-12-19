@@ -54,7 +54,7 @@
 
 #define WEAK __attribute__((weak))
 
-typedef struct { VkImage image, gen[3]; VkFormat format, gen_format; int ngen; int w, h, has_crop, crop[4]; uint64_t frame, at, queued, value, pid; double step; } PresentJob;   // pid: the frame's present ID (vk_reflex_frame); gen: its generated pictures, in the order they go on screen (vk_fg_present_gens); step: the game step the frame was simulated with
+typedef struct { VkImage image, gen[3]; VkFormat format, gen_format; int ngen; int w, h, has_crop, crop[4]; uint64_t frame, at, queued, value, drawn, pid; double step; } PresentJob;   // pid: the frame's present ID (vk_reflex_frame); gen: its generated pictures, in the order they go on screen (vk_fg_present_gens); step: the game step the frame was simulated with; drawn: the timeline value of this frame's last submission (its draws and generated pictures), taken when the present is handed over so later frames' submissions do not hold this frame's pictures back
 
 static PlatMutex pl = PLAT_MUTEX_INIT;
 static PlatCond pcv = PLAT_COND_INIT;   // job queued, job taken, job submitted
@@ -363,7 +363,7 @@ static void present_main(void *arg) {
         vk_reflex_submit_frame(j.pid);
         // the frame's last submission, its interpolation included: no submission goes out before p_done counts this
         // blit (vk_present_drain)
-        uint64_t drawn = j.ngen ? vk_sync_issued() : 0;
+        uint64_t drawn = j.ngen ? (j.drawn ? j.drawn : vk_sync_issued()) : 0;
         int group = 0;
         if (j.ngen)
             group = vk_present_blit_group(j.gen, j.ngen, j.gen_format, j.image, j.format, j.w, j.h,
@@ -469,6 +469,7 @@ static void present_image(const tex_t *t, const int crop[4], uint64_t at_ns, uin
     vk_hdr_present_source(img, &j.image, &j.format);   // TOTK_HDR: the float picture the game copied into it, same size
     vk_fg_present_swap(&j.image, &j.format);   // TOTK_FG_TEST (frame generation checks): another picture in its place
     vk_fg_present_gens(j.image, j.gen, &j.gen_format, &j.ngen);
+    j.drawn = j.ngen ? vk_sync_issued() : 0;   // this frame's last submission; later frames may already be submitted
     if (__atomic_load_n(&fg_live, __ATOMIC_RELAXED) != (j.ngen != 0))
         __atomic_store_n(&fg_live, j.ngen != 0, __ATOMIC_RELAXED);
     if (crop) {
