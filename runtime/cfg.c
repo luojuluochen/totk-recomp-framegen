@@ -718,7 +718,7 @@ static const CfgMeta metas[] = {
     {"OUTPUT_RES", "1920x1080", NULL, RESTART},
     {"RENDER_SCALE", "83", "25..400", RESTART},   // the menu slider: 25..200; the game's own is 5/6 (83 %)
     {"HUD_WIDTH", "full", "full|21:9|16:9", RESTART},
-    {"DRAW_DISTANCE", "off", "off|subtle|balanced|extended|near|low", RESTART},
+    {"DRAW_DISTANCE", "off", "off|subtle|balanced|extended|near|low|minimal|extreme", RESTART},
     {"DYNAMIC_RES", "1", "0|1", LIVE},   // resolution.c res_dynres_live
     {"UPSCALER", "fsr", "fsr|bilinear", LIVE},
     {"SHARPNESS", "80", "0..100", LIVE},

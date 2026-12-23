@@ -8,9 +8,11 @@
 //   subtle   1.20x  -> LOD 6 (60 m)
 //   balanced 1.35x  -> LOD 7 (70 m)
 //   extended 1.50x  -> LOD 8 (80 m)
-// The two lower presets scale the same radii and LOD band down for performance:
+// The lower presets scale the same radii and LOD band down for performance:
 //   near     0.80x  -> LOD 4 (40 m)
 //   low      0.65x  -> LOD 3 (30 m)
+//   minimal  0.40x  -> LOD 2 (20 m)
+//   extreme  0.25x  -> LOD 1 (10 m)
 // DisplayRadius is capped at 1000.0 m and never scaled below 10.0 m; LoadRadius stays at least 20.0 m beyond
 // DisplayRadius and is capped at 1050.0 m. Raising presets never shorten a LoadRadius that is already beyond the
 // target; lowering presets shorten both radii together. Only actors whose Category is in STATIC_CATEGORIES are
@@ -55,8 +57,10 @@ static const Preset presets[] = {
     {1.50f, 8}, // extended -> 80 m
     {0.80f, 4}, // near     -> 40 m
     {0.65f, 3}, // low      -> 30 m
+    {0.40f, 2}, // minimal  -> 20 m
+    {0.25f, 1}, // extreme  -> 10 m
 };
-static const char *const preset_names[] = {"off", "subtle", "balanced", "extended", "near", "low"};
+static const char *const preset_names[] = {"off", "subtle", "balanced", "extended", "near", "low", "minimal", "extreme"};
 
 // The preset the settings name now; 0 (off) for "off" and for a value the menu cannot write.
 int draw_distance_preset(void) {

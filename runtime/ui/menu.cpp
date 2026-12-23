@@ -648,8 +648,8 @@ static void row_hud_width(void) {
     opt_choice_list("TOTK_HUD_WIDTH", UI_MENU_HUD_WIDTH, vals, names, n, UI_MENU_HUD_WIDTH_DESC);
 }
 
-// The DLSS / upscaler / frame generation rows stay out of the menu; their settings are still read from totk.ini.
-static const bool kDlssMenuRows = false;
+// The DLSS / upscaler / frame generation rows are in the menu again.
+static const bool kDlssMenuRows = true;
 
 // The 3D scene upscaler (vk_dlaa.c): off, NVIDIA DLSS, AMD FSR 3.1 or AMD FSR 4, Intel XeSS. An engine that cannot
 // run here is left out of the steps, and the note under the value says why; a totk.ini that names it anyway shows it,
@@ -734,11 +734,12 @@ static void row_sssr(void) {
 }
 
 static void row_draw_distance(void) {
-    static const char *const vals[] = {"off", "subtle", "balanced", "extended", "near", "low"};
-    const char *names[6] = {menu_text(UI_MENU_OFF), menu_text(UI_MENU_DRAW_DISTANCE_SUBTLE),
+    static const char *const vals[] = {"off", "subtle", "balanced", "extended", "near", "low", "minimal", "extreme"};
+    const char *names[8] = {menu_text(UI_MENU_OFF), menu_text(UI_MENU_DRAW_DISTANCE_SUBTLE),
                             menu_text(UI_MENU_DRAW_DISTANCE_BALANCED), menu_text(UI_MENU_DRAW_DISTANCE_EXTENDED),
-                            menu_text(UI_MENU_DRAW_DISTANCE_NEAR), menu_text(UI_MENU_DRAW_DISTANCE_LOW)};
-    opt_choice_list("TOTK_DRAW_DISTANCE", UI_MENU_DRAW_DISTANCE, vals, names, 6, UI_MENU_DRAW_DISTANCE_DESC);
+                            menu_text(UI_MENU_DRAW_DISTANCE_NEAR), menu_text(UI_MENU_DRAW_DISTANCE_LOW),
+                            menu_text(UI_MENU_DRAW_DISTANCE_MINIMAL), menu_text(UI_MENU_DRAW_DISTANCE_EXTREME)};
+    opt_choice_list("TOTK_DRAW_DISTANCE", UI_MENU_DRAW_DISTANCE, vals, names, 8, UI_MENU_DRAW_DISTANCE_DESC);
 }
 
 static void row_gpu(void) {
