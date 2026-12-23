@@ -362,8 +362,8 @@ extern "C" VkFgEngine vk_fg_engine(void) {
 }
 
 // The settings and the contexts, once: at start with frame_gen naming a generator, else at the first frame after the
-// menu turns one on (vk_fg_wanted). DLSS frame generation is brought up by vk_dlaa_init with NGX, before this: only the
-// sizes and the count are set here, and it needs a restart to be picked.
+// menu turns one on (vk_fg_wanted). DLSS frame generation is brought up by vk_dlss_start with NGX before the first
+// frame: only the sizes and the count are set here, and it needs a restart to be picked.
 static bool started;
 static void start(void) {
     started = true;
@@ -423,7 +423,9 @@ static void start(void) {
 }
 
 extern "C" void vk_fg_init(void) {
-    if (vk_fg_engine() != VK_FG_OFF) start();
+    // DLSS frame generation waits for the first frame: boot brings NGX up after the device exists (vk_dlss_start),
+    // so dlssg availability is not known yet here.
+    if (vk_fg_engine() == VK_FG_FSR3) start();
 }
 
 extern "C" int vk_fg_active(void) { return g.live && vk_fg_engine() != VK_FG_OFF; }

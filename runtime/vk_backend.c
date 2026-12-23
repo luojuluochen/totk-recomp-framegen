@@ -165,6 +165,8 @@ static void gpu_wait(uint64_t value) {
     vkWaitSemaphores(c->device, &wi, 1000000000ull);   // (drawn; a second at most)
 }
 
+static void flip_phase1_done(void);
+
 // The real picture's target time of the next frame generation group on the pacing grid (0: none), the last group's
 // end and the picture count the grid was made for. Cleared when a frame goes out without generated pictures.
 static uint64_t pg_grid, pg_last;
@@ -175,7 +177,8 @@ static int pg_n, pg_grid_mode = 1, pg_good;
 #define PG_GOOD_GROUPS 20
 
 // The group's presents (all its blits submitted): the generated pictures once the GPU has drawn the frame (gpu: its
-// last submission's value), then the game's frame once its blit is drawn (f). Two pacings:
+// last submission's value), then the game's frame once its blit is drawn (f). tags holds ngen + 1 tags matching the
+// blits (the generated pictures in order, then the game's frame). Two pacings:
 // - While the GPU keeps the frame limit (frame_step_cap_ns) the pictures sit on a fixed grid that advances one frame
 //   limit per group; the generated pictures are one step (limit / (count + 1)) apart and the game's frame is on the
 //   group's slot. A frame that finishes early waits for its grid time and a late picture flips at once, so the GPU's
@@ -186,9 +189,10 @@ static int pg_n, pg_grid_mode = 1, pg_good;
 //   present thread never blocks the render thread on the present queue and the GPU stays fed. After PG_GOOD_GROUPS
 //   groups within 1.5% of the limit the grid takes over again. Unlike a grid whose period adapts to the measured
 //   interval, this fallback can never hold a slow period after the scene got lighter.
-static void present_group(const PresentJob *j, uint64_t gpu, uint64_t f) {
+static void present_group(const PresentJob *j, uint64_t gpu, uint64_t f, const uint64_t *tags) {
     uint64_t t0 = kern_now_ns();
     gpu_wait(gpu);
+    flip_phase1_done();   // with async flip pacing, let present_main submit the next group during the sleeps
     uint64_t t1 = kern_now_ns();
     uint64_t now = kern_now_ns();
     double dt = fs_last_gen ? (double)(now - fs_last_gen) : 0;
@@ -202,6 +206,7 @@ static void present_group(const PresentJob *j, uint64_t gpu, uint64_t f) {
         pg_good = 0;
     }
     int n = j->ngen > 0 ? j->ngen : 1;
+    unsigned game_tag = (unsigned)(j->ngen > 0 ? j->ngen : 0);
     uint64_t cap = frame_step_cap_ns();
     if (cap < 2000000 || cap > 200000000ull) cap = 16666667ull;
     if (pg_grid_mode) {
@@ -223,7 +228,7 @@ static void present_group(const PresentJob *j, uint64_t gpu, uint64_t f) {
             wait_until(at);
             uint64_t t = kern_now_ns();
             fs_present(t, k ? FS_GEN : FS_REAL_GEN);
-            vk_present_flip();
+            vk_present_flip_tag(tags ? tags[k] : 0);
             if (t > at) late += t - at;
         }
         gpu_wait(f);
@@ -231,7 +236,7 @@ static void present_group(const PresentJob *j, uint64_t gpu, uint64_t f) {
         wait_until(at);
         uint64_t t2 = kern_now_ns();
         fs_present(t2, FS_GEN_REAL);
-        vk_present_flip();
+        vk_present_flip_tag(tags ? tags[game_tag] : 0);
         if (t2 > at) late += t2 - at;
         pg_grid += cap;
         pg_last = kern_now_ns();
@@ -248,7 +253,7 @@ static void present_group(const PresentJob *j, uint64_t gpu, uint64_t f) {
             if (step > 0) wait_until(at);
             uint64_t t = kern_now_ns();
             fs_present(t, k ? FS_GEN : FS_REAL_GEN);
-            vk_present_flip();
+            vk_present_flip_tag(tags ? tags[k] : 0);
             if (step > 0 && t > at) late += t - at;
         }
         gpu_wait(f);
@@ -256,7 +261,7 @@ static void present_group(const PresentJob *j, uint64_t gpu, uint64_t f) {
         if (step > 0) wait_until(at);
         uint64_t t2 = kern_now_ns();
         fs_present(t2, FS_GEN_REAL);
-        vk_present_flip();
+        vk_present_flip_tag(tags ? tags[game_tag] : 0);
         if (step > 0 && t2 > at) late += t2 - at;
     }
     fs_win.gpu_wait += (t1 - t0) / 1e6, fs_run.gpu_wait += (t1 - t0) / 1e6;
@@ -344,12 +349,93 @@ static void pt_done(void *arg) {
            frame_step_world_us() / 1e6);
 }
 
+// Asynchronous flip-pacing thread (TOTK_FG_ASYNC_FLIP=1, default off). present_main submits blits and advances
+// p_done without waiting for present_group's pacing sleeps, so vk_present_drain() on the game threads never stalls
+// behind frame N-1's flip pacing. At most one job sits in fjob while flip_main paces the previous one.
+typedef struct {
+    PresentJob j;
+    uint64_t drawn, f, pn, tag0, tags[4];
+    int group;
+} FlipJob;
+static PlatMutex fl = PLAT_MUTEX_INIT;
+static PlatCond fcv = PLAT_COND_INIT;
+static FlipJob fjob;
+static int fpending, fbusy, fwait_gpu, flip_thread;
+static uint64_t flip_seq, flip_last, flip_last_queued;
+static int flip_ready_mode;
+
+static void flip_phase1_done(void) {
+    plat_mutex_lock(&fl);
+    if (fwait_gpu) {
+        fwait_gpu = 0;
+        plat_cond_broadcast(&fcv);
+    }
+    plat_mutex_unlock(&fl);
+}
+
+static void flip_run(const FlipJob *fj) {
+    const PresentJob *j = &fj->j;
+    uint64_t t0 = kern_now_ns(), ready_at = t0;
+    if (fj->group > 0) {
+        present_group(j, fj->drawn, fj->f, fj->tags);
+    } else {
+        // FIFO and mailbox already wait for the blit semaphore before display. In Immediate, optionally wait
+        // for the GPU before queuing the present, but keep the original slot so a late frame cannot shift the next.
+        if (RT_KNOB_ON(flip_ready_mode) && vk_present_is_immediate()) {
+            gpu_wait(fj->f);
+            ready_at = kern_now_ns();
+        }
+        wait_until(j->at);
+        fs_last_gen = 0;   // (the next generated picture starts the spacing anew)
+        fs_present(kern_now_ns(), FS_ALL);
+    }
+    uint64_t t1 = kern_now_ns();
+    if (fj->group <= 0) vk_present_flip_tag(fj->tag0);
+    if (fj->pn) __atomic_store_n(&pt[fj->pn % PT_N].flip, kern_now_ns(), __ATOMIC_RELEASE);
+    // TOTK_TRACE=present: one line per present: the host present's interval, the interval of the game's present
+    // calls (when the host present went out before back-edge pacing), the wait and how far past its target it went
+    if (rt_trace & RT_TRACE_PRESENT)
+        rt_log("present: frame %llu interval %.3f ms, game %.3f ms, waited %.3f ms, %.3f ms past target, ready wait %.3f ms",
+               (unsigned long long)j->frame, flip_last ? (t1 - flip_last) / 1e6 : 0.0,
+               flip_last_queued ? (j->queued - flip_last_queued) / 1e6 : 0.0, (t1 - t0) / 1e6,
+               j->at && t1 > j->at ? (t1 - j->at) / 1e6 : 0.0, (ready_at - t0) / 1e6);
+    flip_last = t1;
+    flip_last_queued = j->queued;
+}
+
+static void flip_main(void *arg) {
+    (void)arg;
+    plat_mutex_lock(&fl);
+    for (;;) {
+        while (!fpending) plat_cond_wait(&fcv, &fl);
+        FlipJob fj = fjob;
+        fpending = 0;
+        fbusy = 1;
+        // fwait_gpu tracks the currently running job's phase-1 GPU wait; setting it here when popping fj ensures
+        // finishing frame N never clobbers frame N+1's fwait_gpu.
+        fwait_gpu = fj.group > 0;
+        plat_cond_broadcast(&fcv);
+        plat_mutex_unlock(&fl);
+        flip_run(&fj);
+        plat_mutex_lock(&fl);
+        fbusy = 0;
+        fwait_gpu = 0;
+        plat_cond_broadcast(&fcv);
+    }
+}
+
+static void flip_drain(void) {
+    plat_mutex_lock(&fl);
+    while (fpending || fbusy) plat_cond_wait(&fcv, &fl);
+    plat_mutex_unlock(&fl);
+}
+
 static void present_main(void *arg) {
     (void)arg;
     perf_core_thread(PCORE_PRESENT);
     plat_thread_priority(PLAT_PRIO_ABOVE_NORMAL);   // display slots are deadline work, above the game's normal-priority threads
-    uint64_t last = 0, last_queued = 0;
-    int ready_mode = rt_knob("PRESENT_READY", "0");
+    flip_ready_mode = rt_knob("PRESENT_READY", "0");
+    int async_flip = rt_knob("FG_ASYNC_FLIP", "0") != 0;
     plat_mutex_lock(&pl);
     for (;;) {
         while (!pj_n) plat_cond_wait(&pcv, &pl);
@@ -358,18 +444,35 @@ static void present_main(void *arg) {
         pj_n--;
         plat_cond_broadcast(&pcv);
         plat_mutex_unlock(&pl);
+        int want_async = async_flip && j.ngen && vk_present_can_async_flip();
+        if (want_async) {
+            plat_mutex_lock(&fl);
+            if (!flip_thread) {
+                if (!plat_thread_spawn(flip_main, NULL, "vk flip", 0)) rt_fatal("vk: cannot start the flip thread");
+                flip_thread = 1;
+            }
+            while (fpending || fwait_gpu) plat_cond_wait(&fcv, &fl);
+            plat_mutex_unlock(&fl);
+        } else if (flip_thread) {
+            flip_drain();
+        }
         if (flight_on) vk_thumbs_frame(j.frame);
         vk_reflex_present_frame(j.pid);   // the present of this blit, and the submission after it, are the frame's
         vk_reflex_submit_frame(j.pid);
         // the frame's last submission, its interpolation included: no submission goes out before p_done counts this
         // blit (vk_present_drain)
         uint64_t drawn = j.ngen ? (j.drawn ? j.drawn : vk_sync_issued()) : 0;
+        uint64_t tags[4] = {0}, tag0 = 0;
         int group = 0;
-        if (j.ngen)
+        if (j.ngen) {
+            for (int i = 0; i < j.ngen + 1 && i < 4; i++) tags[i] = ++flip_seq;
             group = vk_present_blit_group(j.gen, j.ngen, j.gen_format, j.image, j.format, j.w, j.h,
-                                          j.has_crop ? j.crop : NULL);
-        else
-            vk_present_blit(j.image, VK_IMAGE_LAYOUT_GENERAL, j.format, j.w, j.h, j.has_crop ? j.crop : NULL);
+                                          j.has_crop ? j.crop : NULL, tags);
+        } else {
+            tag0 = ++flip_seq;
+            vk_present_blit_tag(j.image, VK_IMAGE_LAYOUT_GENERAL, j.format, j.w, j.h,
+                                j.has_crop ? j.crop : NULL, tag0);
+        }
         uint64_t f = vk_sync_submit(NULL, 0);   // a timeline value after the blit: deferred destruction waits for the blit too
         if (j.value && f != j.value)
             rt_fatal("vk: the present of frame %llu signalled %llu, queued as %llu", (unsigned long long)j.frame,
@@ -383,39 +486,33 @@ static void present_main(void *arg) {
             r->queued = j.queued, r->step = j.step;
             vk_completion_add(f, pt_done, (void *)(uintptr_t)pn);
         }
+        int use_async = want_async && group > 0;
+        FlipJob fj = {.j = j, .drawn = drawn, .f = f, .pn = pn, .tag0 = tag0, .group = group};
+        if (group > 0) memcpy(fj.tags, tags, (size_t)(j.ngen + 1) * sizeof tags[0]);
+        if (use_async) {
+            plat_mutex_lock(&fl);
+            fjob = fj;
+            fpending = 1;
+            plat_cond_broadcast(&fcv);
+            plat_mutex_unlock(&fl);
+        }
         plat_mutex_lock(&pl);
         if (f > p_present_value) p_present_value = f;
         p_done++;
         plat_cond_broadcast(&pcv);
         plat_mutex_unlock(&pl);
-        uint64_t t0 = kern_now_ns(), ready_at = t0;
-        if (group > 0) {
-            present_group(&j, drawn, f);
-        } else if (!j.ngen) {
-            // FIFO and mailbox already wait for the blit semaphore before display. In Immediate, optionally wait
-            // for the GPU before queuing the present, but keep the original slot so a late frame cannot shift the next.
-            if (RT_KNOB_ON(ready_mode) && vk_present_is_immediate()) {
-                gpu_wait(f);
-                ready_at = kern_now_ns();
+        if (j.ngen) {
+            if (group > 0) {
+                if (!use_async) flip_run(&fj);
+            } else {
+                // A group member did not go in: the fallback presented the game's frame alone, already done.
+                pg_grid = 0;
+                if (pn) __atomic_store_n(&pt[pn % PT_N].flip, kern_now_ns(), __ATOMIC_RELEASE);
             }
-            wait_until(j.at);
-            fs_last_gen = 0;   // (the next generated picture starts the spacing anew)
-            fs_present(kern_now_ns(), FS_ALL);
+        } else {
+            pg_grid = 0;
+            flip_run(&fj);
         }
-        // (frame generation's group was presented by present_group, or the fallback presented the game's frame alone)
-        if (!group) pg_grid = 0;   // a frame without its group breaks the grid: the next group starts a new one
-        uint64_t t1 = kern_now_ns();
-        if (!group && !j.ngen) vk_present_flip();
-        if (pn) __atomic_store_n(&pt[pn % PT_N].flip, kern_now_ns(), __ATOMIC_RELEASE);
-        // TOTK_TRACE=present: one line per present: the host present's interval, the interval of the game's present
-        // calls (when the host present went out before back-edge pacing), the wait and how far past its target it went
-        if (rt_trace & RT_TRACE_PRESENT)
-            rt_log("present: frame %llu interval %.3f ms, game %.3f ms, waited %.3f ms, %.3f ms past target, ready wait %.3f ms",
-                   (unsigned long long)j.frame, last ? (t1 - last) / 1e6 : 0.0,
-                   last_queued ? (j.queued - last_queued) / 1e6 : 0.0, (t1 - t0) / 1e6,
-                   j.at && t1 > j.at ? (t1 - j.at) / 1e6 : 0.0, (ready_at - t0) / 1e6);
-        last = t1;
-        last_queued = j.queued;
         vk_pipeline_autosave();   // starts the autosave thread once
         plat_mutex_lock(&pl);
     }
@@ -488,7 +585,7 @@ static void present_image(const tex_t *t, const int crop[4], uint64_t at_ns, uin
     p_queued++;
     plat_cond_broadcast(&pcv);
     plat_mutex_unlock(&pl);
-    if (rdoc_active()) { vk_present_drain(); rdoc_after_present(frame); }
+    if (rdoc_active()) { vk_present_drain(); flip_drain(); rdoc_after_present(frame); }
 }
 
 // ---- Asynchronous replay
@@ -920,7 +1017,7 @@ static uint64_t vk_be_submit(const uint64_t *handles, int n) {
     }
     return replay_enqueue(&it);
 }
-static void vk_be_finish(void) { vk_sync_start(); replay_drain(DR_FINISH); vk_present_drain(); vk_sync_finish(); }
+static void vk_be_finish(void) { vk_sync_start(); replay_drain(DR_FINISH); vk_present_drain(); flip_drain(); vk_sync_finish(); }
 static int replay_check(void) {
     static int on = -1;
     if (on < 0) {
@@ -1084,8 +1181,9 @@ const GfxBackend gfx_vulkan_backend = {
 
 void vk_backend_shutdown(void) {
     replay_drain(DR_FINISH);
-    gfx_exit_log();
     vk_present_drain();
+    flip_drain();
+    gfx_exit_log();
     vk_sync_shutdown();
     vk_mem_shutdown();
     vk_shutdown();
