@@ -367,6 +367,8 @@
 # load radius at least 20 m beyond display and capped at 1050 m. To avoid Panic Blood Moons with high grass range
 # the actor heap grows by 32 MiB (subtle/balanced) or 64 MiB (extended). Game versions 1.1.0, 1.2.1 and 1.4.3.
 # Read at start.
+# Draw distance: off, subtle/balanced/extended (1.20x/1.35x/1.50x and LOD 60/70/80 m) or near/low (0.80x/0.65x and
+# LOD 40/30 m, drawing less scenery for a faster frame). Read at start.
 # draw_distance = off
 # Steady detail under load: 1 skips the game's setup for lowering model and texture detail when the frame rate drops,
 # as the emulator mod "Disable LOD Quality Reduction" does (set steady); 0 (the default) leaves it. Leave it off on weak

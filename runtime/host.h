@@ -320,6 +320,8 @@ uint64_t res_grass_heap_extra_kib(void);                   // TOTK_GRASS_RANGE: 
 uint64_t res_grass_heap_extra_bytes(void);                 // the same, added to the application pool, 2 MiB steps
 uint32_t res_grass_cut_px(void);                          // TOTK_GRASS_RANGE: grass cut map side; 0 = 128
 // ---- draw distance (draw_distance.c): TOTK_DRAW_DISTANCE
+int draw_distance_preset(void);                             // draw_distance.c: 0 off, else the preset index
+int draw_distance_reduces(void);                            // 1 when the preset lowers radii and LOD instead of raising them
 uint64_t draw_distance_actor_heap_extra_kib(void);         // added to ActorInstanceHeap and Actor; 0 = off
 uint64_t draw_distance_actor_heap_extra_bytes(void);       // the same, added to the application pool, 2 MiB steps
 int draw_distance_pack_build(const char *rel, int is_actor, const void *in, size_t n,

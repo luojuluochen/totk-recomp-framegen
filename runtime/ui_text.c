@@ -193,11 +193,14 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_DRAW_DISTANCE] = "Draw distance",
     [UI_MENU_DRAW_DISTANCE_DESC] = "How far the game keeps static scenery (terrain props, trees, rocks, ruins, caves) alive. "
                                    "Higher scales the display and load radii (1.20x, 1.35x, 1.50x) and widens the LOD middle "
-                                   "band (50 -> 60, 70, 80 m). Display radius capped at 1000 m; load radius at least 20 m "
-                                   "beyond display and capped at 1050 m. Takes effect at the next start.",
+                                   "band (50 -> 60, 70, 80 m); Near (0.80x, 40 m) and Low (0.65x, 30 m) shrink them to draw "
+                                   "less for a faster frame. Display radius stays at least 10 m and at most 1000 m; load "
+                                   "radius stays 20 m beyond display and at most 1050 m. Takes effect at the next start.",
     [UI_MENU_DRAW_DISTANCE_SUBTLE] = "Subtle (1.20x)",
     [UI_MENU_DRAW_DISTANCE_BALANCED] = "Balanced (1.35x)",
     [UI_MENU_DRAW_DISTANCE_EXTENDED] = "Extended (1.50x)",
+    [UI_MENU_DRAW_DISTANCE_NEAR] = "Near (0.80x)",
+    [UI_MENU_DRAW_DISTANCE_LOW] = "Low (0.65x)",
     [UI_MENU_DLSS_PRESET] = "DLSS model",
     [UI_MENU_DLSS_PRESET_DESC] = "Which DLSS model runs. Automatic follows NVIDIA's advice per mode: K for DLAA, Quality "
                                  "and Balanced, M for Performance, L for Ultra Performance. J: slightly less ghosting "
@@ -3013,6 +3016,8 @@ static const char *const text_zh_hans[UI_TEXT_COUNT] = {
     [UI_MENU_DRAW_DISTANCE_SUBTLE] = "微弱 (1.20x)",
     [UI_MENU_DRAW_DISTANCE_BALANCED] = "平衡 (1.35x)",
     [UI_MENU_DRAW_DISTANCE_EXTENDED] = "扩展 (1.50x)",
+    [UI_MENU_DRAW_DISTANCE_NEAR] = "较近 (0.80x)",
+    [UI_MENU_DRAW_DISTANCE_LOW] = "低 (0.65x)",
     [UI_MENU_CONTACT_SHADOWS] = "接触阴影",
     [UI_MENU_CONTACT_SHADOWS_DESC] = "阴影贴图遗漏的细小太阳阴影：脚下、石头下、草丛和褶皱中。在光照之后于屏幕空间追踪。下次启动时生效。",
     [UI_MENU_PCSS] = "柔和阴影",

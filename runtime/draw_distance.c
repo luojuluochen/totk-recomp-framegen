@@ -8,9 +8,13 @@
 //   subtle   1.20x  -> LOD 6 (60 m)
 //   balanced 1.35x  -> LOD 7 (70 m)
 //   extended 1.50x  -> LOD 8 (80 m)
-// DisplayRadius is capped at 1000.0 m; LoadRadius stays at least 20.0 m beyond DisplayRadius and is capped at
-// 1050.0 m. A LoadRadius that is already beyond the target is never shortened. Only actors whose Category is in
-// STATIC_CATEGORIES are changed.
+// The two lower presets scale the same radii and LOD band down for performance:
+//   near     0.80x  -> LOD 4 (40 m)
+//   low      0.65x  -> LOD 3 (30 m)
+// DisplayRadius is capped at 1000.0 m and never scaled below 10.0 m; LoadRadius stays at least 20.0 m beyond
+// DisplayRadius and is capped at 1050.0 m. Raising presets never shorten a LoadRadius that is already beyond the
+// target; lowering presets shorten both radii together. Only actors whose Category is in STATIC_CATEGORIES are
+// changed.
 //
 // Actor heap safety: when TOTK_DRAW_DISTANCE != off the port grows ActorInstanceHeap and its parent Actor by
 // draw_distance_actor_heap_extra_kib() (32 MiB for subtle/balanced, 64 MiB for extended) to avoid Panic Blood
@@ -39,6 +43,7 @@ static const char *const static_categories[] = {
 
 #define MAX_DISPLAY_RADIUS 1000.0f
 #define MAX_LOAD_RADIUS 1050.0f
+#define MIN_DISPLAY_RADIUS 10.0f
 #define LOAD_MARGIN 20.0f
 
 // Presets: index 0 is off. { factor, lod_scale }
@@ -48,8 +53,10 @@ static const Preset presets[] = {
     {1.20f, 6}, // subtle   -> 60 m
     {1.35f, 7}, // balanced -> 70 m
     {1.50f, 8}, // extended -> 80 m
+    {0.80f, 4}, // near     -> 40 m
+    {0.65f, 3}, // low      -> 30 m
 };
-static const char *const preset_names[] = {"off", "subtle", "balanced", "extended"};
+static const char *const preset_names[] = {"off", "subtle", "balanced", "extended", "near", "low"};
 
 // The preset the settings name now; 0 (off) for "off" and for a value the menu cannot write.
 int draw_distance_preset(void) {
@@ -60,10 +67,17 @@ int draw_distance_preset(void) {
     return 0;
 }
 
-// Actor heap extra: 32 MiB for subtle/balanced, 64 MiB for extended, 0 for off.
+// 1 when the preset scales radii and LOD down instead of up (near, low).
+int draw_distance_reduces(void) {
+    int p = draw_distance_preset();
+    return p > 0 && p < (int)(sizeof presets / sizeof *presets) && presets[p].factor < 1.0f;
+}
+
+// Actor heap extra: 32 MiB for subtle/balanced, 64 MiB for extended, 0 for off and the lower presets.
 uint64_t draw_distance_actor_heap_extra_kib(void) {
     int p = draw_distance_preset();
-    if (p == 0) return 0;
+    if (p <= 0) return 0;
+    if (presets[p].factor < 1.0f) return 0;   // lowering radii cannot overflow the actor heap
     if (p == 3) return 64 * 1024; // extended: 64 MiB
     return 32 * 1024;             // subtle/balanced: 32 MiB
 }
@@ -176,7 +190,7 @@ static int set_s32(uint8_t *p, size_t n, const char *path, int32_t v) {
     if (!byml_leaf(p, n, path, &type, &off) || type != 0xd1) return 0;
     int32_t current;
     memcpy(&current, p + off, 4);
-    if (current >= v) return 0;
+    if (current == v) return 0;
     memcpy(p + off, &v, 4);
     return 1;
 }
@@ -251,18 +265,24 @@ int draw_distance_patch_actor_table(void *data, size_t n, int preset) {
         if (!category_allowed(category)) continue;
         if (!has_display || !has_load || !isfinite(display) || !isfinite(load) || display <= 0.0f || load <= 0.0f) continue;
 
+        int lower = factor < 1.0f;
         float new_display = display * factor;
         if (new_display > MAX_DISPLAY_RADIUS) new_display = MAX_DISPLAY_RADIUS;
-        if (new_display <= display) continue; // already at or beyond cap
-
+        if (lower) {
+            if (new_display < MIN_DISPLAY_RADIUS) new_display = MIN_DISPLAY_RADIUS;
+            if (new_display >= display) continue;   // already at the floor
+        } else if (new_display <= display) {
+            continue;   // already at or beyond cap
+        }
         memcpy(p + display_off, &new_display, 4);
         changed++;
 
         float wanted_load = new_display + LOAD_MARGIN;
-        float new_load = load;
+        float new_load = lower ? load * factor : load;
         if (new_load < wanted_load) new_load = wanted_load;
         if (new_load > MAX_LOAD_RADIUS) new_load = MAX_LOAD_RADIUS;
-        if (new_load > load) {
+        if (lower && new_load > load) new_load = load;   // never grow a radius on a lowering preset
+        if (new_load != load) {
             memcpy(p + load_off, &new_load, 4);
             changed++;
         }

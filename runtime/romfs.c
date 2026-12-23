@@ -1100,7 +1100,7 @@ static int find_actorinfo_index(void) {
 }
 
 static void draw_distance_overlay(int actor_grown) {
-    if (!draw_distance_actor_heap_extra_kib()) return;
+    if (!draw_distance_preset()) return;
     static const char keeps[] = "the game keeps its own draw distances";
     Overlay *base, *dic_base;
     size_t dn, n, out_n;
@@ -1108,7 +1108,7 @@ static void draw_distance_overlay(int actor_grown) {
     if (!dic) return;
 
     int actor_idx = find_actorinfo_index();
-    if (!actor_grown) {
+    if (!actor_grown && !draw_distance_reduces()) {
         rt_log("draw_distance: actor radii unchanged because the actor heap could not be grown");
     } else if (actor_idx < 0) {
         rt_log("draw_distance: no ActorInfo table in RomFS");

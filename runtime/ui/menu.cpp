@@ -734,10 +734,11 @@ static void row_sssr(void) {
 }
 
 static void row_draw_distance(void) {
-    static const char *const vals[] = {"off", "subtle", "balanced", "extended"};
-    const char *names[4] = {menu_text(UI_MENU_OFF), menu_text(UI_MENU_DRAW_DISTANCE_SUBTLE),
-                            menu_text(UI_MENU_DRAW_DISTANCE_BALANCED), menu_text(UI_MENU_DRAW_DISTANCE_EXTENDED)};
-    opt_choice_list("TOTK_DRAW_DISTANCE", UI_MENU_DRAW_DISTANCE, vals, names, 4, UI_MENU_DRAW_DISTANCE_DESC);
+    static const char *const vals[] = {"off", "subtle", "balanced", "extended", "near", "low"};
+    const char *names[6] = {menu_text(UI_MENU_OFF), menu_text(UI_MENU_DRAW_DISTANCE_SUBTLE),
+                            menu_text(UI_MENU_DRAW_DISTANCE_BALANCED), menu_text(UI_MENU_DRAW_DISTANCE_EXTENDED),
+                            menu_text(UI_MENU_DRAW_DISTANCE_NEAR), menu_text(UI_MENU_DRAW_DISTANCE_LOW)};
+    opt_choice_list("TOTK_DRAW_DISTANCE", UI_MENU_DRAW_DISTANCE, vals, names, 6, UI_MENU_DRAW_DISTANCE_DESC);
 }
 
 static void row_gpu(void) {
