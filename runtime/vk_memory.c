@@ -1083,6 +1083,25 @@ int vk_mem_vram(uint64_t *used, uint64_t *budget, int *exact) {
     return 1;
 }
 
+uint64_t vk_vram_dedicated(const VkPhysicalDeviceMemoryProperties *mp) {
+    if (!mp) return 0;
+    uint64_t best = 0;
+    for (uint32_t h = 0; h < mp->memoryHeapCount && h < VK_MAX_MEMORY_HEAPS; h++) {
+        if (!(mp->memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) continue;
+        int dedicated = 0;
+        for (uint32_t t = 0; t < mp->memoryTypeCount && t < VK_MAX_MEMORY_TYPES; t++) {
+            VkMemoryPropertyFlags f = mp->memoryTypes[t].propertyFlags;
+            if (mp->memoryTypes[t].heapIndex == h && (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+                !(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+                dedicated = 1;
+                break;
+            }
+        }
+        if (dedicated && mp->memoryHeaps[h].size > best) best = mp->memoryHeaps[h].size;
+    }
+    return best;
+}
+
 // ---------------------------------------------------------------- page write generations
 // Two-level table over the guest address space (below 2^39): 256 MiB chunks of 65,536 page generations, allocated
 // when a page of the chunk is first stamped. 0 = never stamped.
@@ -4837,6 +4856,7 @@ void vk_mem_shadow_prologue(VkCommandBuffer cb, uint64_t fence) {
 // of SCR_BLOCK is kept from the first use; larger buffers than half a block go to the default pool.
 #define SCR_BLOCK (64ull << 20)
 static VmaPool scr_pool;
+static VkDeviceSize scr_block = SCR_BLOCK;
 static int scr_pool_tried;
 
 VkResult vk_scratch_buffer(VkDeviceSize size, VkBuffer *buf, VmaAllocation *alloc) {
@@ -4851,23 +4871,21 @@ VkResult vk_scratch_buffer(VkDeviceSize size, VkBuffer *buf, VmaAllocation *allo
         if (!scr_pool_tried) {
             // two blocks with 8 GiB or more of device-local memory: fight2's first world frame deswizzles about
             // 280 MiB, more than the GPU finishes while the replay records, and the pool grew by four blocks there
-            VkDeviceSize vram = 0;
-            for (uint32_t h = 0; h < c->mem_props.memoryHeapCount && h < VK_MAX_MEMORY_HEAPS; h++)
-                if (c->mem_props.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT && c->mem_props.memoryHeaps[h].size > vram)
-                    vram = c->mem_props.memoryHeaps[h].size;
+            uint64_t vram = vk_vram_dedicated(&c->mem_props);
+            if (!vram || vram < (4ull << 30)) scr_block = 32ull << 20;
             uint32_t type;
-            VmaPoolCreateInfo pi = {.blockSize = SCR_BLOCK, .minBlockCount = vram >= (8ull << 30) ? 2 : 1};
+            VmaPoolCreateInfo pi = {.blockSize = scr_block, .minBlockCount = vram >= (8ull << 30) ? 2 : 1};
             if (vmaFindMemoryTypeIndexForBufferInfo(c->vma, &bi, &aci, &type) == VK_SUCCESS) {
                 pi.memoryTypeIndex = type;
                 if (vmaCreatePool(c->vma, &pi, &scr_pool) != VK_SUCCESS) scr_pool = NULL;
             }
             rt_log("vk: upload scratch pool %s (%u blocks of %llu MiB kept)", scr_pool ? "created" : "unavailable: default pool",
-                   (unsigned)pi.minBlockCount, (unsigned long long)(SCR_BLOCK >> 20));
+                   (unsigned)pi.minBlockCount, (unsigned long long)(scr_block >> 20));
             __atomic_store_n(&scr_pool_tried, 1, __ATOMIC_RELEASE);
         }
         plat_rmutex_unlock(&cmd_lock);
     }
-    if (scr_pool && bi.size <= SCR_BLOCK / 2) aci.pool = scr_pool;
+    if (scr_pool && bi.size <= scr_block / 2) aci.pool = scr_pool;
     VkResult r = vmaCreateBuffer(c->vma, &bi, &aci, buf, alloc, NULL);
     if (r == VK_SUCCESS && open_active) open_b.held += bi.size;   // the caller defers its free to the open batch
     return r;
@@ -4897,7 +4915,12 @@ static void tex_pool_init(VkCtx *c, const VkImageCreateInfo *ci) {
     plat_once(&cmd_once, cmd_init, NULL);
     plat_rmutex_lock(&cmd_lock);
     if (!tex_pool_tried) {
-        tex_block = (VkDeviceSize)cfg_int("TOTK_TEX_BLOCK_MIB") << 20;   // schema default 64
+        tex_block = (VkDeviceSize)cfg_int("TOTK_TEX_BLOCK_MIB") << 20;   // schema default 64, scaled down on small GPUs
+        if (!cfg_is_set("TOTK_TEX_BLOCK_MIB")) {
+            uint64_t vram = vk_vram_dedicated(&c->mem_props);
+            if (!vram || vram < (3ull << 30)) tex_block = 16ull << 20;
+            else if (vram < (6ull << 30)) tex_block = 32ull << 20;
+        }
         VmaAllocationCreateInfo aci = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
         VmaPoolCreateInfo pi = {.blockSize = tex_block};
         if (tex_block && vmaFindMemoryTypeIndexForImageInfo(c->vma, ci, &aci, &tex_type) == VK_SUCCESS) {

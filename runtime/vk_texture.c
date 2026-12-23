@@ -888,12 +888,29 @@ static void sweep_pressure(void) {   // tex_lock held
     if (vram_pressure < 0) {
         const char *s = cfg_get("TOTK_TEX_VRAM_PRESSURE");
         vram_pressure = s && *s ? atoi(s) : 90;
+        if (!cfg_is_set("TOTK_TEX_VRAM_PRESSURE")) {
+            const VkCtx *c = vk_ctx();
+            uint64_t vram = c ? vk_vram_dedicated(&c->mem_props) : 0;
+            if (!vram || vram < (4ull << 30)) vram_pressure = 85;   // tighter headroom on small and shared-memory GPUs
+        }
         if (vram_pressure < 0 || vram_pressure > 100) vram_pressure = 90;
         const char *m = cfg_get("TOTK_TEX_RELEASED_MIB");
-        released_cap = (m && *m ? strtoull(m, NULL, 10) : 1024) << 20;
-        rt_log("vk: released textures under VRAM pressure: %s%d%%; above %llu MiB of them: %s (TOTK_TEX_RELEASED_MIB)",
+        if (cfg_is_set("TOTK_TEX_RELEASED_MIB") && m && *m) {
+            released_cap = strtoull(m, NULL, 10) << 20;
+        } else {
+            // Unset: scale the cache with the GPU's own memory. Low-end cards keep far fewer released textures in VRAM
+            // while the large ones keep the 1024 MiB that keeps re-uploads rare.
+            const VkCtx *c = vk_ctx();
+            uint64_t vram = c ? vk_vram_dedicated(&c->mem_props) : 0;
+            uint64_t cap = vram ? vram / 16 : (128ull << 20);
+            if (cap < (128ull << 20)) cap = 128ull << 20;
+            if (cap > (1024ull << 20)) cap = 1024ull << 20;
+            released_cap = cap;
+        }
+        rt_log("vk: released textures under VRAM pressure: %s%d%%; above %llu MiB of them: %s (TOTK_TEX_RELEASED_MIB%s)",
                vram_pressure ? "dropped above " : "off", vram_pressure, (unsigned long long)(released_cap >> 20),
-               released_cap ? "dropped" : "no cap");
+               released_cap ? "dropped" : "no cap",
+               cfg_is_set("TOTK_TEX_RELEASED_MIB") ? "" : ", automatic for this GPU");
     }
     if (!rel_head || submit_epoch & 7) return;   // the budget query every 8 submits
     uint64_t need = released_cap && rel_bytes_total > released_cap ? rel_bytes_total - released_cap : 0;

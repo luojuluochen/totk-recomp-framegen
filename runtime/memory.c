@@ -370,7 +370,15 @@ void mem_init(void) {
     if (!alias_pages) rt_fatal("memory: cannot allocate the alias page map");
 #ifdef _WIN32
     const char *lazy = cfg_get("TOTK_HEAP_LAZY");
-    heap_lazy = lazy && atoi(lazy) != 0;   // opt-in: an untouched heap page then faults on its first read too
+    if (cfg_is_set("TOTK_HEAP_LAZY")) {
+        heap_lazy = lazy && atoi(lazy) != 0;
+    } else {
+        // Unset: on a machine with 16 GiB of RAM or less, commit the game's heap a chunk at a time as it is first
+        // touched, saving the large part of the heap the game never uses; larger machines keep it committed up front.
+        float used = 0, total = 0, proc = 0;
+        plat_mem_info(&used, &total, &proc);
+        heap_lazy = total > 0 && total <= 16.0f * 1024.0f;
+    }
     plat_mem_fault_reads(heap_lazy);
 #endif
     const char *pool = cfg_get("TOTK_APP_POOL");

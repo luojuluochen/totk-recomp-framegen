@@ -479,6 +479,9 @@ void vk_mem_census(uint64_t frame);               // at each present: pool censu
 // 0: this allocator's own allocations against the heap sizes. 0 when unknown. Where device memory takes host memory
 // (vk_mem_host_room) the budget is at most the use plus that room.
 int vk_mem_vram(uint64_t *used, uint64_t *budget, int *exact);
+// Bytes of dedicated device-local memory (a heap with a memory type that is neither host visible nor host coherent);
+// 0 for an integrated GPU whose device-local memory is system RAM. Used to scale memory defaults on small GPUs.
+uint64_t vk_vram_dedicated(const VkPhysicalDeviceMemoryProperties *mp);
 // Bytes the system can still give device memory beyond a reserve (TOTK_MEM_RESERVE_MIB) where device memory takes host
 // memory: a UMA GPU (commit and physical memory), or a discrete GPU whose device-local memory took process commit in
 // vk_mem_host_probe (commit). UINT64_MAX elsewhere.
