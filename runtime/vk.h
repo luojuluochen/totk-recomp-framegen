@@ -189,9 +189,14 @@ uint64_t vk_reflex_submit_id(void);
 void vk_reflex_present_frame(uint64_t id);  // the present thread, before the blit of frame id
 int vk_has_reflex(void);
 // Colour adjustment on the present (vk_color.c): with TOTK_COLOR_* away from their defaults, records a pass that writes
-// src's crop rectangle {x, y, w, h}, adjusted, into an RGBA16F image of that size in GENERAL and returns it (the caller
+// src's crop rectangle {x, y, w, h}, adjusted, into an RGBA8 image of that size in GENERAL and returns it (the caller
 // scales that one instead, crop {0, 0, w, h}); VK_NULL_HANDLE = nothing recorded. src is in GENERAL, fmt its format.
 VkImage vk_color_record(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat fmt, const int crop[4]);
+// Direct colour adjustment into a swapchain image of the crop's size, left in COLOR_ATTACHMENT_OPTIMAL: 1 when it
+// recorded, 0 to use vk_color_record and the blit. It replaces the RGBA8 intermediate and the full-screen blit with
+// one full-screen draw, reading src once and writing dst once.
+int vk_color_fragment(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat fmt, const int crop[4], VkImage dst,
+                      VkImageView dst_view, VkFormat dst_fmt);
 void vk_color_release(void);   // before the device goes away
 // HDR output (vk_hdr.c). vk_hdr_wanted: TOTK_HDR, read once. vk_hdr_surface_format: the HDR10 surface format when wanted
 // and offered (1). vk_hdr_set_active: gfx_present.c says whether the swapchain is HDR10 (vk_hdr_active). vk_hdr_encode:

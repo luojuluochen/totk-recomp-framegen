@@ -1089,17 +1089,21 @@ static int present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w,
                      VK_ACCESS_2_TRANSFER_WRITE_BIT);
     }
     // Colour adjustment (TOTK_COLOR_*, vk_color.c), or on an HDR10 swapchain the PQ encode (vk_hdr.c; the adjustment is
-    // for SDR): a copy of the crop takes the game image's place below
-    VkImage graded = !general ? VK_NULL_HANDLE : g_sc_hdr ? vk_hdr_encode(cb, slot, src, fmt, rect)
-                                                         : vk_color_record(cb, slot, src, fmt, rect);
+    // for SDR). A 1:1 SDR picture is adjusted straight into the swapchain image (one full-screen draw, no RGBA8
+    // intermediate and no following blit); anything else goes through the intermediate and the FSR/blit scale.
+    int direct = general && !g_sc_hdr && g_sc_view[idx] && to[0] == 0 && to[1] == 0 && to[2] == cw && to[3] == ch &&
+                 vk_color_fragment(cb, slot, src, fmt, rect, dst, g_sc_view[idx], g_sc_fmt);
+    VkImage graded = !direct && general ? (g_sc_hdr ? vk_hdr_encode(cb, slot, src, fmt, rect)
+                                                    : vk_color_record(cb, slot, src, fmt, rect))
+                                        : VK_NULL_HANDLE;
     const int grect[4] = {0, 0, cw, ch};
     VkImage psrc = graded ? graded : src;
     VkFormat pfmt = graded ? VK_FORMAT_R8G8B8A8_UNORM : fmt;
     const int *prect = graded ? grect : rect;
     // FSR (TOTK_UPSCALER) when the picture's rectangle is larger than the crop; else the bilinear blit
-    int fsr = general && vk_fsr_record(cb, slot, psrc, pfmt, graded ? cw : w, graded ? ch : h, prect, dst, to);
-    g_scaler = fsr ? 2 : cw != to[2] || ch != to[3];
-    if (!fsr) {
+    int fsr = !direct && general && vk_fsr_record(cb, slot, psrc, pfmt, graded ? cw : w, graded ? ch : h, prect, dst, to);
+    g_scaler = fsr ? 2 : direct ? 0 : cw != to[2] || ch != to[3];
+    if (!fsr && !direct) {
         if (general)   // a GENERAL source (vk_texture.c images): earlier submissions' writes become visible to the blit here
             sync_barrier(cb, psrc, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                          VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
@@ -1114,9 +1118,9 @@ static int present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w,
                          VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0);
     }
     // last: the image's layout, and the stage and access of its last write, as each step leaves it
-    VkImageLayout last = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    VkPipelineStageFlags2 last_stage = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-    VkAccessFlags2 last_write = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    VkImageLayout last = direct ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    VkPipelineStageFlags2 last_stage = direct ? VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT : VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    VkAccessFlags2 last_write = direct ? VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT : VK_ACCESS_2_TRANSFER_WRITE_BIT;
     // HDR10: the menu goes into vk_hdr.c's RGBA8 image, which is then blended onto the swapchain image at the HUD's white
     VkImageView menu_view = overlay && g_sc_hdr ? vk_hdr_ui_target(cb, g_sc_ext.width, g_sc_ext.height) : VK_NULL_HANDLE;
     if (overlay && g_sc_hdr && !menu_view) overlay = 0;

@@ -306,7 +306,7 @@ static _Atomic uint64_t presents_cnt;
 
 #ifdef RT_PATCH_PAGE
 static void cubemap_hook(Cpu *c) {
-    if (cubemap_mode < 0) cubemap_mode = rt_knob("CUBEMAP_DIV", "0");
+    if (cubemap_mode < 0) cubemap_mode = rt_knob("CUBEMAP_DIV", "1");
     uint8_t en = 0;
     memcpy(&en, (const void *)(uintptr_t)(c->x[8] + 0x530), 1);
     c->x[8] = en;
