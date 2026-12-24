@@ -101,7 +101,6 @@ typedef struct {
 } FgStats;
 static FgStats fs_win, fs_run;
 static uint64_t fs_last, fs_last_gen;   // the last present (0 after a gap) and the last generated one
-static double fs_iv;                    // ns between generated pictures, smoothed (factor 0.1, Savage Wind's)
 
 static void fs_add(FgStats *s, int k, double ms) {
     unsigned b = ms <= 0 ? 0 : ms / FS_BIN_MS >= FS_BINS ? FS_BINS - 1 : (unsigned)(ms / FS_BIN_MS);
@@ -170,24 +169,28 @@ static void flip_phase1_done(void);
 // The real picture's target time of the next frame generation group on the pacing grid (0: none), the last group's
 // end and the picture count the grid was made for. Cleared when a frame goes out without generated pictures.
 static uint64_t pg_grid, pg_last;
-static int pg_n, pg_grid_mode = 1, pg_good;
+static int pg_n, pg_grid_mode = 1;
 // A grid group that ends more than this late means the GPU (or the CPU feeding it) missed the frame limit: fall back
 // to a phase-continuous grid with a slightly longer fixed period and one picture step of buffered latency. The period
-// moves only from how late groups are against that grid (never from the measured interval, which would follow the
-// pacing and feed back on itself): a sustained late group lengthens it by 5% (at most twice the limit), and after
-// PG_FB_SHRINK_GROUPS clean groups it shortens by 1/64 until it reaches the limit again.
+// moves only from how late groups are against that grid (never from a measured interval, which would follow the pacing
+// and feed back on itself): three late groups in a row lengthen it by 2% (at most twice the limit), and clean groups
+// shorten it by 1/32 until it reaches the limit again. Once it has stayed at the limit for PG_FB_RETURN_GROUPS clean
+// units the un-buffered grid takes over again, so a transient hitch does not leave extra latency or change the game's
+// frame cadence for the rest of the session. A late group costs a little of the clean credit, so a scene with a few
+// late groups still recovers instead of holding the slower period, while steady lateness stops the shortening.
 static uint64_t pg_fb_grid, pg_fb_last, pg_fb_period;
 static int pg_fb_n, pg_fb_good, pg_fb_late;
+static uint64_t pg_cap_seen;
+static int pg_n_seen;
 #define PG_LATE_NS 300000ull
-#define PG_GOOD_GROUPS 20
-#define PG_FB_SHRINK_GROUPS 180
+#define PG_LATE_RUN 3
+#define PG_FB_CLEAN 4
+#define PG_FB_SHRINK_GROUPS 16   // times PG_FB_CLEAN
+#define PG_FB_RETURN_GROUPS 48   // times PG_FB_CLEAN
 
-static uint64_t pg_fb_start(uint64_t cap, int n) {
-    uint64_t p = fs_iv > 0 ? (uint64_t)(fs_iv * 1.08 + 0.5) : cap + cap / 16;
-    if (p < cap) p = cap;
-    if (p > cap * 2) p = cap * 2;
-    pg_fb_period = p, pg_fb_grid = 0, pg_fb_last = 0, pg_fb_n = n, pg_fb_good = 0, pg_fb_late = 0;
-    return p;
+static void pg_fb_start(uint64_t cap, int n) {
+    pg_fb_period = cap + cap / 16;
+    pg_fb_grid = 0, pg_fb_last = 0, pg_fb_n = n, pg_fb_good = 0, pg_fb_late = 0;
 }
 
 // The group's presents (all its blits submitted): the generated pictures once the GPU has drawn the frame (gpu: its
@@ -201,7 +204,8 @@ static uint64_t pg_fb_start(uint64_t cap, int n) {
 // - When the GPU misses the limit, the group sits on its own phase-continuous grid whose period is a little longer
 //   than the spacing the game's frames arrive at, with one picture step of buffered latency so early finishes wait
 //   instead of moving the next group and late finishes do not reset every group's phase. The period changes only
-//   from group lateness against this grid: sustained lateness lengthens it, clean groups shorten it toward the limit.
+//   from group lateness against this grid: sustained lateness lengthens it, clean groups shorten it toward the limit
+//   quickly enough to return from a transient hitch.
 static void present_group(const PresentJob *j, uint64_t gpu, uint64_t f, const uint64_t *tags) {
     uint64_t t0 = kern_now_ns();
     gpu_wait(gpu);
@@ -210,24 +214,24 @@ static void present_group(const PresentJob *j, uint64_t gpu, uint64_t f, const u
     uint64_t now = kern_now_ns();
     double dt = fs_last_gen ? (double)(now - fs_last_gen) : 0;
     if (dt > 0 && dt < 1e8) {
-        fs_iv = fs_iv > 0 ? fs_iv + (dt - fs_iv) * 0.1 : dt;
         fs_last_gen = now;
     } else {
-        fs_last_gen = now;   // a pause (a menu, a load): start the estimates over
-        fs_iv = 0;
+        fs_last_gen = now;   // a pause (a menu, a load): start the pacing state over
         pg_grid_mode = 1;
-        pg_good = 0;
         pg_fb_period = 0, pg_fb_grid = 0, pg_fb_last = 0, pg_fb_n = 0, pg_fb_good = 0, pg_fb_late = 0;
     }
     int n = j->ngen > 0 ? j->ngen : 1;
     unsigned game_tag = (unsigned)(j->ngen > 0 ? j->ngen : 0);
     uint64_t cap = frame_step_cap_ns();
     if (cap < 2000000 || cap > 200000000ull) cap = 16666667ull;
-    if (pg_grid_mode) {
-        if (fs_iv > (double)cap * 1.04) pg_grid_mode = 0, pg_grid = 0, pg_good = 0, pg_fb_start(cap, n);
-    } else if (!pg_fb_period || pg_fb_n != n) {
-        pg_fb_start(cap, n);
+    int64_t dcap = (int64_t)cap - (int64_t)pg_cap_seen;
+    if (pg_n_seen != n || pg_cap_seen == 0 || dcap > (int64_t)(pg_cap_seen / 50) ||
+        dcap < -(int64_t)(pg_cap_seen / 50)) {   // a multiplier or limit change: the old cadence does not apply
+        pg_n_seen = n, pg_cap_seen = cap;
+        pg_grid = 0, pg_last = 0, pg_grid_mode = 1;
+        pg_fb_period = 0, pg_fb_grid = 0, pg_fb_last = 0, pg_fb_good = 0, pg_fb_late = 0;
     }
+    if (!pg_grid_mode && (!pg_fb_period || pg_fb_n != n)) pg_fb_start(cap, n);
     uint64_t late = 0;
     if (pg_grid_mode) {
         uint64_t step = (cap + (uint64_t)(n + 1) / 2) / (uint64_t)(n + 1);
@@ -253,9 +257,10 @@ static void present_group(const PresentJob *j, uint64_t gpu, uint64_t f, const u
         pg_grid += cap;
         pg_last = kern_now_ns();
         if (late > PG_LATE_NS) {
-            pg_grid_mode = 0, pg_grid = 0, pg_good = 0;
-            if (dt > (double)cap) fs_iv = dt;   // the frame spacing already shows the slower rate
-            pg_fb_start(cap, n);
+            if (++pg_fb_late >= PG_LATE_RUN)
+                pg_grid_mode = 0, pg_grid = 0, pg_fb_start(cap, n);
+        } else {
+            pg_fb_late = 0;
         }
     } else {
         pg_grid = 0;
@@ -282,22 +287,26 @@ static void present_group(const PresentJob *j, uint64_t gpu, uint64_t f, const u
         pg_fb_grid += pg_fb_period;
         pg_fb_last = kern_now_ns();
         if (late > PG_LATE_NS) {
-            if (++pg_fb_late >= 2) {
-                uint64_t p = pg_fb_period + pg_fb_period / 20 + 1000;
+            if (pg_fb_good > 0) pg_fb_good--;
+            if (++pg_fb_late >= PG_LATE_RUN) {
+                uint64_t p = pg_fb_period + pg_fb_period / 50 + 1000;
                 if (p > cap * 2) p = cap * 2;
                 pg_fb_period = p;   // keep the phase: the longer period takes effect from the next group on
                 pg_fb_late = 0, pg_fb_good = 0;
             }
         } else {
             pg_fb_late = 0;
-            if (late <= 100000 && pg_fb_period > cap) {
-                if (++pg_fb_good >= PG_FB_SHRINK_GROUPS) {
-                    uint64_t p = pg_fb_period - pg_fb_period / 64;
+            pg_fb_good += PG_FB_CLEAN;
+            if (pg_fb_period > cap) {
+                if (pg_fb_good >= PG_FB_SHRINK_GROUPS * PG_FB_CLEAN) {
+                    uint64_t p = pg_fb_period - pg_fb_period / 32;
                     if (p < cap) p = cap;
                     pg_fb_period = p, pg_fb_good = 0;
                 }
-            } else if (pg_fb_period <= cap) {
-                pg_fb_good = 0;
+            } else if (pg_fb_good >= PG_FB_RETURN_GROUPS * PG_FB_CLEAN) {
+                // Back to the plain grid: no extra buffer or latency while the GPU keeps the limit with room to spare.
+                pg_grid_mode = 1, pg_grid = 0, pg_last = 0, pg_n = 0;
+                pg_fb_period = 0, pg_fb_grid = 0, pg_fb_last = 0, pg_fb_good = 0, pg_fb_late = 0;
             }
         }
     }
