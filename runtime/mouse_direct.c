@@ -382,6 +382,20 @@ static int mouse_shake_step(MouseShake *s, float deg, uint64_t now) {
 // A host call at an instruction site, not an AAPCS64 function replacement. Preserve every guest register except
 // x and s10, which carry the processed camera input (x is s9 in 1.4.3, s11 in 1.2.1: MouseLayout.input_x), and
 // perform the displaced store of x at [x20 + 0x420].
+// Mouse deltas are collected between camera updates, whose wall-clock spacing varies a little even when the game's
+// frame cadence is even, and the raw counts of one update vary with the mouse's report rate. The direct camera turns by
+// the mouse's rate over the game's smoothed real-time step instead (as the stick path uses the frame ratio), then
+// through a short exponential filter (target and position, so steady motion keeps its exact rate) to take the polling
+// jitter out without changing the degrees per count. The filter state is shared by every camera: only one camera step
+// runs at a time.
+#define MOUSE_ANGLE_TAU_S 0.010
+static float mouse_angle_pos[2], mouse_angle_target[2];
+static uint64_t mouse_angle_when;
+static void mouse_angle_reset(void) {
+    mouse_angle_pos[0] = mouse_angle_pos[1] = mouse_angle_target[0] = mouse_angle_target[1] = 0;
+    mouse_angle_when = 0;
+}
+
 static void camera_input(Cpu *c) {
     const unsigned rx = mouse_layout()->input_x;
     mouse_input_object = 0;
@@ -442,6 +456,31 @@ static void camera_input(Cpu *c) {
             double hz = frame_step_limit_hz();
             if (hz > 0) ratio = (float)(30 / hz);
         }
+        // Normalise this step's counts to the game's smoothed frame step and ease the result: a constant mouse speed
+        // then turns the camera the same amount every displayed picture, whatever the input polling or step timing.
+        double adt = mouse_angle_when && step_now > mouse_angle_when ? (double)(step_now - mouse_angle_when) * 1e-9 : 0;
+        int angle_fresh = !mouse_angle_when || adt <= 0 || adt > 0.1 || !accept || sensitivity <= 0;
+        if (angle_fresh) mouse_angle_reset();
+        float scale = 1;
+        double game_step = frame_step_now_s();
+        if (!angle_fresh && game_step > 0) scale = (float)fmin(2.0, fmax(0.5, game_step / adt));
+        if (accept && sensitivity > 0) {
+            float raw_angle[2] = {-dx * DEG_PER_COUNT * sensitivity * (flags & 2 ? -1 : 1) * scale,
+                                  dy * DEG_PER_COUNT * sensitivity * (flags & 4 ? -1 : 1) * scale};
+            float alpha = angle_fresh ? 1.0f : 1.0f - expf((float)(-adt / MOUSE_ANGLE_TAU_S));
+            for (int a = 0; a < 2; a++) {
+                mouse_angle_target[a] += raw_angle[a];
+                float moved = (mouse_angle_target[a] - mouse_angle_pos[a]) * alpha;
+                mouse_angle_pos[a] += moved;
+                next.angle[a] = moved;
+                if (fabsf(mouse_angle_target[a] - mouse_angle_pos[a]) < 1e-5f) {
+                    moved += mouse_angle_target[a] - mouse_angle_pos[a];
+                    mouse_angle_pos[a] = mouse_angle_target[a];
+                    next.angle[a] = moved;
+                }
+            }
+        }
+        mouse_angle_when = step_now;
         if (isfinite(ratio) && ratio > 0 && sensitivity > 0 && (dx || dy)) {
             if (accept) mouse_input_object = c->x[20];
             float x, y;
@@ -450,8 +489,6 @@ static void camera_input(Cpu *c) {
             float hand = HAND_PER_COUNT * sensitivity / ratio;
             next.motion[0] = fminf(HAND_MAX, fmaxf(-HAND_MAX, dx * hand * (flags & 2 ? -1 : 1)));
             next.motion[1] = fminf(HAND_MAX, fmaxf(-HAND_MAX, -dy * hand * (flags & 4 ? -1 : 1)));
-            next.angle[0] = -dx * DEG_PER_COUNT * sensitivity * (flags & 2 ? -1 : 1);
-            next.angle[1] = dy * DEG_PER_COUNT * sensitivity * (flags & 4 ? -1 : 1);
             // stick_sens multiplies the game's stick turn rates (camera_speed.c): the mouse divides it out
             if (accept) mouse_stick_add(dx, dy, STICK_PER_COUNT * sensitivity / (ratio * cam_speed_applied()), ability,
                                         &x, &y);
@@ -470,6 +507,7 @@ static void camera_input(Cpu *c) {
         // Off the direct path (another mouse_mode, or a camera without a direct hook) no step follows a shake: a side
         // left set would hold input.c's right stick at full tilt
         __atomic_store_n(&shake_side, 0, __ATOMIC_RELAXED);
+        mouse_angle_reset();
     }
     plat_mutex_lock(&sample_lock);
     MouseSample last = sample;

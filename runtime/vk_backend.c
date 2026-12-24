@@ -173,11 +173,12 @@ static int pg_n, pg_grid_mode = 1;
 // A grid group that ends more than this late means the GPU (or the CPU feeding it) missed the frame limit: fall back
 // to a phase-continuous grid with a slightly longer fixed period and one picture step of buffered latency. The period
 // moves only from how late groups are against that grid (never from a measured interval, which would follow the pacing
-// and feed back on itself): three late groups in a row lengthen it by 2% (at most twice the limit), and clean groups
-// shorten it by 1/32 until it reaches the limit again. Once it has stayed at the limit for PG_FB_RETURN_GROUPS clean
-// units the un-buffered grid takes over again, so a transient hitch does not leave extra latency or change the game's
-// frame cadence for the rest of the session. A late group costs a little of the clean credit, so a scene with a few
-// late groups still recovers instead of holding the slower period, while steady lateness stops the shortening.
+// and feed back on itself): three late groups in a row enter the fallback, a late fallback group lengthens the period
+// in proportion to how late it was (at most twice the limit), and clean groups shorten it by 1/64 until it reaches the
+// limit again. Once it has stayed at the limit for PG_FB_RETURN_GROUPS clean units the un-buffered grid takes over
+// again, so a transient hitch does not leave extra latency or change the game's frame cadence for the rest of the
+// session. A single late grid group changes neither the period nor the mode; in the fallback, isolated late groups still
+// add a little margin because the GPU is already over budget there.
 static uint64_t pg_fb_grid, pg_fb_last, pg_fb_period;
 static int pg_fb_n, pg_fb_good, pg_fb_late;
 static uint64_t pg_cap_seen;
@@ -185,7 +186,7 @@ static int pg_n_seen;
 #define PG_LATE_NS 300000ull
 #define PG_LATE_RUN 3
 #define PG_FB_CLEAN 4
-#define PG_FB_SHRINK_GROUPS 16   // times PG_FB_CLEAN
+#define PG_FB_SHRINK_GROUPS 24   // times PG_FB_CLEAN
 #define PG_FB_RETURN_GROUPS 48   // times PG_FB_CLEAN
 
 static void pg_fb_start(uint64_t cap, int n) {
@@ -288,18 +289,16 @@ static void present_group(const PresentJob *j, uint64_t gpu, uint64_t f, const u
         pg_fb_last = kern_now_ns();
         if (late > PG_LATE_NS) {
             if (pg_fb_good > 0) pg_fb_good--;
-            if (++pg_fb_late >= PG_LATE_RUN) {
-                uint64_t p = pg_fb_period + pg_fb_period / 50 + 1000;
-                if (p > cap * 2) p = cap * 2;
-                pg_fb_period = p;   // keep the phase: the longer period takes effect from the next group on
-                pg_fb_late = 0, pg_fb_good = 0;
-            }
+            uint64_t p = pg_fb_period + pg_fb_period / 128 + late / (uint64_t)(n + 1) / 2 + 500;
+            if (p > cap * 2) p = cap * 2;
+            pg_fb_period = p;   // keep the phase: the longer period takes effect from the next group on
+            pg_fb_late = 0, pg_fb_good = 0;
         } else {
             pg_fb_late = 0;
             pg_fb_good += PG_FB_CLEAN;
             if (pg_fb_period > cap) {
                 if (pg_fb_good >= PG_FB_SHRINK_GROUPS * PG_FB_CLEAN) {
-                    uint64_t p = pg_fb_period - pg_fb_period / 32;
+                    uint64_t p = pg_fb_period - pg_fb_period / 64;
                     if (p < cap) p = cap;
                     pg_fb_period = p, pg_fb_good = 0;
                 }
