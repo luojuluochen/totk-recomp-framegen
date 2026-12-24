@@ -1977,6 +1977,12 @@ static int fg_feature(VkCommandBuffer cb, const VkDlssgFrame *f) {
     p_setu(G.params, "DLSSG.DynamicResolution", 1);
     p_setu(G.params, "DLSSG.InternalWidth", f->rw);
     p_setu(G.params, "DLSSG.InternalHeight", f->rh);
+    // The multi-frame count is fixed when the feature is made: set it to the most this GPU offers so a live
+    // multiplier change (up to 4x) needs no feature remake. Without it NGX made the feature for one generated frame
+    // and the later pictures of a 3x/4x group repeated or lacked interpolation.
+    p_setu(G.params, "DLSSG.MultiFrameCountMax", (unsigned)(vk_dlssg_max_mult() - 1));
+    p_setu(G.params, "DLSSG.MaxDynamicWidth", f->w > f->rw ? f->w : f->rw);
+    p_setu(G.params, "DLSSG.MaxDynamicHeight", f->h > f->rh ? f->h : f->rh);
     NgxResult r = N.create(cb, NGX_FEATURE_FRAMEGENERATION, G.params, &G.feat);
     if (!NGX_OK(r) || !G.feat) {
         rt_log("dlssg: NGX could not make the frame generation feature (%#x): off for the run", (unsigned)r);
